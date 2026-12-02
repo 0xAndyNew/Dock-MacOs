@@ -323,19 +323,33 @@ impl DockState {
 
             let mut matched = by_app.remove(&key).unwrap_or_default();
             if matched.is_empty() {
+                // Match known Windows launcher aliases (e.g. `ms-settings:` -> `systemsettings.exe`,
+                // `wt.exe` -> `windowsterminal.exe`) as well as same-filename exe matches!
+                let mut candidate_stems: Vec<String> = Vec::new();
+                if key.starts_with("ms-settings:") {
+                    candidate_stems.push("systemsettings.exe".into());
+                }
                 if let Some(stem) = pinned_stem {
+                    if stem == "wt.exe" {
+                        candidate_stems.push("windowsterminal.exe".into());
+                    }
+                    candidate_stems.push(stem);
+                }
+
+                for cand in &candidate_stems {
                     let found_key = by_app
                         .keys()
                         .find(|k| {
                             Path::new(k)
                                 .file_name()
                                 .and_then(|s| s.to_str())
-                                .map(|s| s.eq_ignore_ascii_case(&stem))
+                                .map(|s| s.eq_ignore_ascii_case(cand))
                                 .unwrap_or(false)
                         })
                         .cloned();
                     if let Some(fk) = found_key {
                         matched = by_app.remove(&fk).unwrap_or_default();
+                        break;
                     }
                 }
             }
