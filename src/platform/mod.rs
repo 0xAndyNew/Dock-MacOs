@@ -17,11 +17,13 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, SetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
+};
 
 /// Signed integer rectangle supporting negative multi-monitor coordinates (e.g. y = -43).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -171,17 +173,24 @@ pub fn reveal_in_explorer(path: &str) {
     shell_open("explorer.exe", Some(&args));
 }
 
-/// Sends a keyboard chord (e.g. Win+S for Search, Win+N for Notification Center, Win+A for Quick Settings).
+/// Sends a keyboard chord (e.g. Win+S for Search, Win+N for Notification Center, Win+A for Quick Settings)
+/// with proper hardware scan codes and `KEYEVENTF_EXTENDEDKEY` for Win keys.
 pub fn send_key_chord(keys: &[VIRTUAL_KEY]) {
     let mut inputs = Vec::with_capacity(keys.len() * 2);
     for &vk in keys {
+        let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+        let ext = if vk == VK_LWIN || vk == VK_RWIN {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            KEYBD_EVENT_FLAGS(0)
+        };
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    wScan: scan,
+                    dwFlags: ext,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -189,13 +198,19 @@ pub fn send_key_chord(keys: &[VIRTUAL_KEY]) {
         });
     }
     for &vk in keys.iter().rev() {
+        let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+        let ext = if vk == VK_LWIN || vk == VK_RWIN {
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+        } else {
+            KEYEVENTF_KEYUP
+        };
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    wScan: scan,
+                    dwFlags: ext,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -205,4 +220,22 @@ pub fn send_key_chord(keys: &[VIRTUAL_KEY]) {
     unsafe {
         let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+/// Opens the Windows 11 Start Menu reliably even when an elevated window (Task Manager, Admin Terminal)
+/// or Settings is in the foreground, and defers slightly past `WM_LBUTTONUP` so the trailing mouse-up
+/// never dismisses the Start Menu as it opens!
+pub fn open_start_menu_reliable(dock_hwnd: HWND) {
+    let hwnd_raw = dock_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        // Wait for WM_LBUTTONUP to completely drain from the Windows input queue
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            // Take focus briefly onto our own non-elevated Dock HWND so UIPI never drops VK_LWIN!
+            let _ = SetForegroundWindow(HWND(hwnd_raw as *mut _));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        send_key_chord(&[VK_LWIN]);
+    });
 }

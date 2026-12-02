@@ -22,7 +22,9 @@ use crate::platform::window_tracker::{
     minimize_window, normalize_app_key, quit_app_windows, set_dwm_transitions_disabled,
     show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
-use crate::platform::{open_file_with_app, reveal_in_explorer, send_key_chord, shell_open, to_wide, RectI};
+use crate::platform::{
+    open_file_with_app, open_start_menu_reliable, reveal_in_explorer, shell_open, to_wide, RectI,
+};
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
 use crate::render::GpuContext;
 use crate::state::dock_state::{
@@ -45,7 +47,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent,
     UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
+    TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
@@ -632,9 +634,13 @@ impl DockApp {
         }
         let down = primary_button_down();
         if !down {
-            // Button physically released (even if mouse left input_hwnd).
-            // Complete ONCE via unified release handler so a late WM_LBUTTONUP never double-fires!
-            self.complete_pointer_release();
+            // For normal clicks inside `input_bounds` (not an active drag/resize), let `WM_LBUTTONUP`
+            // handle release so no trailing `WM_LBUTTONUP` can arrive AFTER a click opens Start Menu / popup!
+            let is_active_drag = self.state.resize_drag.is_some()
+                || self.state.internal_drag.as_ref().map_or(false, |d| d.active);
+            if is_active_drag || !self.input_bounds.contains(pt.x, pt.y) {
+                self.complete_pointer_release();
+            }
             return;
         }
 
@@ -1291,7 +1297,7 @@ impl DockApp {
         let Some(item) = self.state.slots.get(hidx).cloned() else { return };
         match item {
             DockSlotItem::StartMenu => {
-                send_key_chord(&[VK_LWIN]);
+                open_start_menu_reliable(self.input_hwnd);
             }
             DockSlotItem::PinnedApp { app, app_key, windows, .. } => {
                 if windows.is_empty() {
