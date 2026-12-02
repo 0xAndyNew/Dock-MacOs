@@ -6,7 +6,7 @@ cargo build --release --bin macdock
 Write-Host "[2/3] Building MacDock-Setup installer..." -ForegroundColor Cyan
 cargo build --release --features installer --bin MacDock-Setup
 
-Write-Host "[3/3] Syncing MacDock-Setup.exe to root folder d:\Doc-MacOs..." -ForegroundColor Cyan
+Write-Host "[3/3] Syncing MacDock-Setup.exe to root folder..." -ForegroundColor Cyan
 Copy-Item -Force "target\release\MacDock-Setup.exe" "MacDock-Setup.exe"
 if (Test-Path "MacDock.exe") { Remove-Item -Force "MacDock.exe" }
 

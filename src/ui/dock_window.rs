@@ -22,8 +22,8 @@ use crate::platform::window_tracker::{
     any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
     friendly_app_name, get_window_flight_rects, hide_app_windows, is_group_foreground_live,
     is_window_minimized_live, is_window_valid_live, live_foreground_overlaps_rect,
-    minimize_window, normalize_app_key, quit_app_windows, set_dwm_transitions_disabled,
-    show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
+    minimize_window, normalize_app_key, query_process_aumid, quit_app_windows,
+    set_dwm_transitions_disabled, show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
     copy_text_to_clipboard, launch_app, open_file_with_app, open_start_menu_reliable,
@@ -2515,15 +2515,48 @@ impl DockApp {
                         }),
                     ];
                     if !item.exe_path.is_empty() {
-                        entries.push(ContextMenuEntry::Item(ContextMenuItem {
-                            label: "Mở thư mục chứa file".into(),
-                            alt_label: None,
-                            command: UiCommand::RevealInExplorer(item.exe_path.clone()),
-                            alt_command: None,
-                            checked: false,
-                            destructive: false,
-                            alt_destructive: false,
-                        }));
+                        let aumid = query_process_aumid(item.pid);
+                        let pin_candidate = build_pinned_app_from_running(
+                            &item.name,
+                            &item.exe_path,
+                            aumid.clone(),
+                        );
+                        if let Some(pinned_idx) = self.state.find_matching_pinned_index(&pin_candidate) {
+                            entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                                label: "Bỏ ghim khỏi Dock".into(),
+                                alt_label: None,
+                                command: UiCommand::RemovePinnedApp(pinned_idx),
+                                alt_command: None,
+                                checked: false,
+                                destructive: false,
+                                alt_destructive: false,
+                            }));
+                        } else {
+                            entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                                label: "Ghim vào Dock".into(),
+                                alt_label: None,
+                                command: UiCommand::KeepInDock {
+                                    name: item.name.clone(),
+                                    path: item.exe_path.clone(),
+                                    aumid,
+                                },
+                                alt_command: None,
+                                checked: false,
+                                destructive: false,
+                                alt_destructive: false,
+                            }));
+                        }
+                        if Path::new(&item.exe_path).exists() {
+                            entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                                label: "Mở vị trí tệp".into(),
+                                alt_label: None,
+                                command: UiCommand::RevealInExplorer(item.exe_path.clone()),
+                                alt_command: None,
+                                checked: false,
+                                destructive: false,
+                                alt_destructive: false,
+                            }));
+                        }
                     }
                     entries.push(ContextMenuEntry::Separator);
                     entries.push(ContextMenuEntry::Item(ContextMenuItem {
