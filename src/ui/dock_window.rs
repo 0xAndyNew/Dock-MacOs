@@ -2086,7 +2086,7 @@ impl DockApp {
                     if slot.kind != SlotKind::Icon {
                         return false;
                     }
-                    let r = compute_slot_rect(pill, *slot, pos);
+                    let r = compute_slot_rect(pill, **slot, pos);
                     lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
                 })
                 .map(|(idx, _)| idx)
