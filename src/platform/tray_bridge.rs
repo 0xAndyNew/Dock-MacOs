@@ -222,7 +222,7 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
                     PWSTR(name_buf.as_mut_ptr()),
                     &mut name_len,
                     None,
-                    None,
+                    PWSTR::null(),
                     None,
                     None,
                 );
