@@ -12,6 +12,7 @@ use crate::platform::to_wide;
 use crate::render::muelle_surface::MuellePalette;
 use crate::render::GpuContext;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use windows::core::{Interface, Result};
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::Foundation::Size;
@@ -33,7 +34,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -65,6 +67,7 @@ pub struct SlotVisualSpec {
     pub key: String,
     pub kind: SlotKind,
     pub running: bool,
+    pub badge_count: u32,
     pub tooltip: Option<String>,
     pub icon: Option<IconImage>,
 }
@@ -77,6 +80,7 @@ struct CachedLabel {
 
 struct SlotNode {
     visual: SpriteVisual,
+    badge: Option<(SpriteVisual, f32, f32)>,
     indicator: Option<ShapeVisual>,
     label: Option<(SpriteVisual, f32, f32)>,
 }
@@ -119,6 +123,7 @@ pub struct MuelleScene {
     // GPU texture caches (persist across scene rebuilds so resizing/reordering is instant!)
     icon_brushes: HashMap<String, CompositionSurfaceBrush>,
     label_brushes: HashMap<String, CachedLabel>,
+    badge_brushes: HashMap<u32, CachedLabel>,
 
     // State keys
     scene_signature: String,
@@ -228,6 +233,7 @@ impl MuelleScene {
             last_size_text: String::new(),
             icon_brushes: HashMap::new(),
             label_brushes: HashMap::new(),
+            badge_brushes: HashMap::new(),
             scene_signature: String::new(),
             cur_material: material,
             cur_dark: dark_mode,
@@ -248,6 +254,7 @@ impl MuelleScene {
             let _ = self.shadow.SetOffset(v3(0.0, 8.0 * scale));
             self.cur_radius_px = 0.0;
             self.label_brushes.clear();
+            self.badge_brushes.clear();
             self.scene_signature.clear();
         }
     }
@@ -275,10 +282,17 @@ impl MuelleScene {
             self.scene_signature.clear();
         }
 
-        let mut sig = String::with_capacity(specs.len() * 24);
+        let mut sig = String::with_capacity(specs.len() * 32);
         for s in specs {
             sig.push_str(&s.key);
             sig.push(if s.running { '1' } else { '0' });
+            if s.badge_count > 0 {
+                let _ = write!(sig, "#{}", s.badge_count);
+            }
+            if let Some(tt) = &s.tooltip {
+                sig.push(':');
+                sig.push_str(tt);
+            }
             sig.push('|');
         }
         if sig == self.scene_signature && self.slot_nodes.len() == specs.len() {
@@ -349,6 +363,17 @@ impl MuelleScene {
                 None
             };
 
+            let badge = if spec.kind == SlotKind::Icon && spec.badge_count > 0 {
+                self.get_or_create_badge(gpu, spec.badge_count).and_then(|cl| {
+                    let sv = self.compositor.CreateSpriteVisual().ok()?;
+                    let _ = sv.SetBrush(&cl.brush);
+                    let _ = sv.SetSize(v2(cl.width_dips * scale, cl.height_dips * scale));
+                    Some((sv, cl.width_dips, cl.height_dips))
+                })
+            } else {
+                None
+            };
+
             let label = spec.tooltip.as_deref().and_then(|txt| {
                 let cl = self.get_or_create_label(gpu, txt, dark_mode, pos)?;
                 let sv = self.compositor.CreateSpriteVisual().ok()?;
@@ -360,12 +385,20 @@ impl MuelleScene {
 
             self.slot_nodes.push(SlotNode {
                 visual,
+                badge,
                 indicator,
                 label,
             });
         }
 
-        // Insert labels on top of all icons so tooltips never go behind neighbors
+        // Insert window-count badges above all icons so neighboring magnified icons never clip them
+        for node in &self.slot_nodes {
+            if let Some((bv, _, _)) = &node.badge {
+                let _ = children.InsertAtTop(bv);
+            }
+        }
+
+        // Insert labels on top of all icons & badges so tooltips never go behind neighbors
         for node in &self.slot_nodes {
             if let Some((lv, _, _)) = &node.label {
                 let _ = children.InsertAtTop(lv);
@@ -538,6 +571,20 @@ impl MuelleScene {
                             fit((r.right - r.left) * scale),
                             fit((r.bottom - r.top) * scale),
                         ));
+                    }
+
+                    if let Some((bv, bw, bh)) = &node.badge {
+                        let _ = bv.SetIsVisible(!is_dragged);
+                        if !is_dragged {
+                            let icon_w = (r.right - r.left).max(16.0);
+                            let b_scale = (icon_w / 48.0).clamp(0.82, 1.25);
+                            let dw = bw * b_scale;
+                            let dh = bh * b_scale;
+                            let bx = r.right - dw * 0.72;
+                            let by = r.top - dh * 0.16;
+                            let _ = bv.SetOffset(v3(fit(bx * scale), fit(by * scale)));
+                            let _ = bv.SetSize(v2(fit(dw * scale), fit(dh * scale)));
+                        }
                     }
 
                     if drop_target_slot == Some(i) {
@@ -832,6 +879,137 @@ impl MuelleScene {
         let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
         brush.SetStretch(CompositionStretch::Fill)?;
         Ok(brush)
+    }
+
+    fn get_or_create_badge(&mut self, gpu: &GpuContext, count: u32) -> Option<CachedLabel> {
+        let key = count.min(100);
+        if let Some(cl) = self.badge_brushes.get(&key) {
+            return Some(CachedLabel {
+                brush: cl.brush.clone(),
+                width_dips: cl.width_dips,
+                height_dips: cl.height_dips,
+            });
+        }
+        let created = self.create_badge_uncached(gpu, count)?;
+        let out = CachedLabel {
+            brush: created.brush.clone(),
+            width_dips: created.width_dips,
+            height_dips: created.height_dips,
+        };
+        self.badge_brushes.insert(key, created);
+        Some(out)
+    }
+
+    fn create_badge_uncached(&self, gpu: &GpuContext, count: u32) -> Option<CachedLabel> {
+        let text = if count > 99 {
+            "99+".to_string()
+        } else {
+            count.to_string()
+        };
+        let scale = (self.cur_dpi / 96.0).max(1.0);
+        let pill_h = 17.0_f32;
+        let pill_w = match text.len() {
+            1 => 17.0_f32,
+            2 => 22.0_f32,
+            _ => 27.0_f32,
+        };
+        let pad = 2.0_f32;
+        let w_dips = pill_w + pad * 2.0;
+        let h_dips = pill_h + pad * 2.0;
+        let w_px = (w_dips * scale).ceil().max(4.0);
+        let h_px = (h_dips * scale).ceil().max(4.0);
+
+        let surface = self
+            .graphics
+            .CreateDrawingSurface(
+                Size { Width: w_px, Height: h_px },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )
+            .ok()?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast().ok()?;
+        let fmt = gpu
+            .create_text_format("Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 10.5)
+            .ok()?;
+
+        unsafe {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            let mut offset = POINT::default();
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset).ok()?;
+            dc.SetDpi(self.cur_dpi, self.cur_dpi);
+            dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+
+            let ox = offset.x as f32 / scale;
+            let oy = offset.y as f32 / scale;
+            let pill_r = D2D_RECT_F {
+                left: ox + pad,
+                top: oy + pad,
+                right: ox + pad + pill_w,
+                bottom: oy + pad + pill_h,
+            };
+            let shadow_r = D2D_RECT_F {
+                left: pill_r.left,
+                top: pill_r.top + 1.0,
+                right: pill_r.right,
+                bottom: pill_r.bottom + 1.0,
+            };
+            let rad = pill_h * 0.5;
+
+            if let Ok(sb) = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.36 },
+                None,
+            ) {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: shadow_r, radiusX: rad, radiusY: rad },
+                    &sb,
+                );
+            }
+            if let Ok(fb) = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 0.23, b: 0.19, a: 0.98 },
+                None,
+            ) {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: rad, radiusY: rad },
+                    &fb,
+                );
+            }
+            if let Ok(rb) = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.92 },
+                None,
+            ) {
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: rad, radiusY: rad },
+                    &rb,
+                    1.2,
+                    None,
+                );
+            }
+            if let Ok(tb) = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                None,
+            ) {
+                let w = to_wide(&text);
+                dc.DrawText(
+                    &w[..w.len().saturating_sub(1)],
+                    &fmt,
+                    &pill_r,
+                    &tb,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+            let _ = interop.EndDraw();
+        }
+
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface).ok()?;
+        let _ = brush.SetStretch(CompositionStretch::Fill);
+        Some(CachedLabel {
+            brush,
+            width_dips: w_dips,
+            height_dips: h_dips,
+        })
     }
 
     fn get_or_create_label(

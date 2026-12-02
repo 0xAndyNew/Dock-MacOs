@@ -50,7 +50,9 @@ enum SettingCtrl {
     ReserveWorkAreaToggle,
     SquircleToggle,
     ZoomAnimToggle,
-    MinimizedToggle,
+    MinimizeIntoAppToggle,
+    WindowCountBadgeToggle,
+    SystemTrayToggle,
     BounceToggle,
     StartupToggle,
 }
@@ -135,8 +137,8 @@ impl SettingsWindow {
                 cfg: DockConfig::default(),
                 dark: true,
                 dpi_scale: 1.0,
-                w_dips: 500.0,
-                h_dips: 696.0,
+                w_dips: 520.0,
+                h_dips: 710.0,
                 visible: false,
                 dragging_slider: None,
                 hits: Vec::new(),
@@ -258,8 +260,8 @@ impl SettingsWindow {
                 );
             }
 
-            let mut y = 52.0_f32;
-            let row_h = 40.0_f32;
+            let mut y = 48.0_f32;
+            let row_h = 36.0_f32;
             let x_l = 20.0_f32;
             let x_r = self.w_dips - 20.0;
 
@@ -271,18 +273,24 @@ impl SettingsWindow {
                 r
             };
 
-            let draw_label = |r: D2D_RECT_F, txt: &str| {
+            let draw_label_right = |r: D2D_RECT_F, txt: &str, right_limit: f32| {
                 if let Ok(fb) = dc.CreateSolidColorBrush(&fg, None) {
                     let w = to_wide(txt);
                     dc.DrawText(
                         &w[..w.len().saturating_sub(1)],
                         &self.label_fmt,
-                        &D2D_RECT_F { left: r.left + 12.0, top: r.top, right: r.left + 230.0, bottom: r.bottom },
+                        &D2D_RECT_F { left: r.left + 12.0, top: r.top, right: right_limit, bottom: r.bottom },
                         &fb,
                         Default::default(),
                         Default::default(),
                     );
                 }
+            };
+            let draw_label = |r: D2D_RECT_F, txt: &str| {
+                draw_label_right(r, txt, r.right - 258.0);
+            };
+            let draw_toggle_label = |r: D2D_RECT_F, txt: &str| {
+                draw_label_right(r, txt, r.right - 68.0);
             };
 
             // 1. Icon Size Slider
@@ -296,8 +304,8 @@ impl SettingsWindow {
 
             // 2. Magnification Toggle
             let r = draw_row_bg(y);
-            draw_label(r, "Magnification (Parabolic)");
-            let sw = D2D_RECT_F { left: r.right - 56.0, top: r.top + 7.0, right: r.right - 14.0, bottom: r.bottom - 7.0 };
+            draw_toggle_label(r, "Magnification (Parabolic)");
+            let sw = D2D_RECT_F { left: r.right - 56.0, top: r.top + 6.0, right: r.right - 14.0, bottom: r.bottom - 6.0 };
             draw_switch(&dc, sw, self.cfg.magnification, green);
             self.hits.push((SettingCtrl::MagToggle, sw));
             y += row_h;
@@ -329,18 +337,18 @@ impl SettingsWindow {
             );
             y += row_h;
 
-            // 5. Auto-Hide Mode
+            // 5. Dock Display (Pin / Auto-Hide — moved from Control Center into Settings)
             let r = draw_row_bg(y);
-            draw_label(r, "Auto-Hide Dock");
+            draw_label(r, "Dock Display (Ghim / Tự ẩn)");
             draw_segmented(
                 &dc,
                 &self.pill_fmt,
                 &mut self.hits,
                 r,
                 &[
-                    (SettingCtrl::HideIntelligent, "Smart", self.cfg.auto_hide == AutoHideMode::Intelligent),
-                    (SettingCtrl::HideAlways, "Always", self.cfg.auto_hide == AutoHideMode::Always),
-                    (SettingCtrl::HideNever, "Never", self.cfg.auto_hide == AutoHideMode::Never),
+                    (SettingCtrl::HideNever, "Ghim cố định", self.cfg.auto_hide == AutoHideMode::Never),
+                    (SettingCtrl::HideIntelligent, "Tự ẩn Smart", self.cfg.auto_hide == AutoHideMode::Intelligent),
+                    (SettingCtrl::HideAlways, "Ẩn macOS", self.cfg.auto_hide == AutoHideMode::Always),
                 ],
                 accent,
                 fg,
@@ -420,20 +428,22 @@ impl SettingsWindow {
                 .push((SettingCtrl::GenieSpeedSlider, self.genie_slider_rect));
             y += row_h;
 
-            // 8..14 Boolean Toggles
+            // 8..16 Boolean Toggles
             let toggles = [
+                (SettingCtrl::MinimizeIntoAppToggle, "Thu nhỏ cửa sổ vào icon ứng dụng", !self.cfg.show_minimized_windows),
+                (SettingCtrl::WindowCountBadgeToggle, "Báo số cửa sổ trên icon Dock", self.cfg.show_window_count_badge),
+                (SettingCtrl::SystemTrayToggle, "Hiện khay ứng dụng chạy nền (^ Tray)", self.cfg.show_system_tray),
+                (SettingCtrl::HideTaskbarToggle, "Ẩn Windows Taskbar (Win Taskbar)", self.cfg.hide_windows_taskbar),
                 (SettingCtrl::ZoomAnimToggle, "Genie Minimize/Restore Animation", self.cfg.window_zoom_animation),
-                (SettingCtrl::MinimizedToggle, "Separate Minimized Icons (Off = Into App)", self.cfg.show_minimized_windows),
                 (SettingCtrl::SquircleToggle, "Wrap Icons in Squircle Frame", self.cfg.macos_squircle_icons),
                 (SettingCtrl::ReserveWorkAreaToggle, "Reserve Screen Space When Pinned", self.cfg.reserve_dock_work_area),
-                (SettingCtrl::HideTaskbarToggle, "Hide Native Windows Taskbar", self.cfg.hide_windows_taskbar),
                 (SettingCtrl::BounceToggle, "Animate Opening Apps (Bounce)", self.cfg.animate_opening_apps),
                 (SettingCtrl::StartupToggle, "Launch MacDock at Startup", self.cfg.launch_at_startup),
             ];
             for (ctrl, label, val) in toggles {
                 let r = draw_row_bg(y);
-                draw_label(r, label);
-                let sw = D2D_RECT_F { left: r.right - 56.0, top: r.top + 7.0, right: r.right - 14.0, bottom: r.bottom - 7.0 };
+                draw_toggle_label(r, label);
+                let sw = D2D_RECT_F { left: r.right - 56.0, top: r.top + 6.0, right: r.right - 14.0, bottom: r.bottom - 6.0 };
                 draw_switch(&dc, sw, val, green);
                 self.hits.push((ctrl, sw));
                 y += row_h;
@@ -577,9 +587,17 @@ impl SettingsWindow {
                         self.cfg.window_zoom_animation = !self.cfg.window_zoom_animation;
                         self.emit(UiCommand::ToggleWindowZoom);
                     }
-                    SettingCtrl::MinimizedToggle => {
+                    SettingCtrl::MinimizeIntoAppToggle => {
                         self.cfg.show_minimized_windows = !self.cfg.show_minimized_windows;
                         self.emit(UiCommand::ToggleMinimizedWindows);
+                    }
+                    SettingCtrl::WindowCountBadgeToggle => {
+                        self.cfg.show_window_count_badge = !self.cfg.show_window_count_badge;
+                        self.emit(UiCommand::ToggleWindowCountBadge);
+                    }
+                    SettingCtrl::SystemTrayToggle => {
+                        self.cfg.show_system_tray = !self.cfg.show_system_tray;
+                        self.emit(UiCommand::ToggleSystemTray);
                     }
                     SettingCtrl::BounceToggle => {
                         self.cfg.animate_opening_apps = !self.cfg.animate_opening_apps;
@@ -631,9 +649,9 @@ unsafe fn draw_segmented(
     accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
     fg: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
 ) {
-    let total_w = 216.0_f32;
+    let total_w = 244.0_f32;
     let seg_w = total_w / items.len() as f32;
-    let x0 = row.right - total_w - 12.0;
+    let x0 = row.right - total_w - 10.0;
     for (i, &(ctrl, lbl, selected)) in items.iter().enumerate() {
         let sr = D2D_RECT_F {
             left: x0 + i as f32 * seg_w + 2.0,

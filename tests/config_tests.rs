@@ -8,6 +8,9 @@ fn config_roundtrip_and_clamping() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     let mut cfg = DockConfig::default();
+    assert!(!cfg.show_minimized_windows);
+    assert!(cfg.show_window_count_badge);
+    assert!(cfg.show_system_tray);
     cfg.icon_size = 68.0;
     cfg.magnification_scale = 2.05;
     cfg.position = DockPosition::Left;
@@ -15,6 +18,9 @@ fn config_roundtrip_and_clamping() {
     cfg.multi_monitor = MultiMonitorMode::PrimaryOnly;
     cfg.theme = ThemeMode::Dark;
     cfg.show_menu_bar = true;
+    cfg.show_minimized_windows = true;
+    cfg.show_window_count_badge = false;
+    cfg.show_system_tray = false;
 
     save_config_to(&cfg_path, &cfg).expect("save_config_to failed");
     let loaded = load_config_from(&cfg_path);
@@ -26,6 +32,9 @@ fn config_roundtrip_and_clamping() {
     assert_eq!(loaded.multi_monitor, MultiMonitorMode::PrimaryOnly);
     assert_eq!(loaded.theme, ThemeMode::Dark);
     assert!(loaded.show_menu_bar);
+    assert!(loaded.show_minimized_windows);
+    assert!(!loaded.show_window_count_badge);
+    assert!(!loaded.show_system_tray);
 
     // Verify out-of-range values clamp safely
     let mut wild = DockConfig::default();

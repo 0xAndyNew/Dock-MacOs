@@ -4,6 +4,7 @@ pub mod dock_window;
 pub mod menubar_window;
 pub mod settings_window;
 pub mod stacks_popup;
+pub mod tray_popup;
 pub mod zoom_animator;
 
 /// Shared command enum dispatched from Context Menu, Top Menu Bar, Control Center, and Settings back to DockController.
@@ -38,13 +39,17 @@ pub enum UiCommand {
     ToggleReserveWorkArea,
     ToggleMenuBar,
     ToggleMinimizedWindows,
+    ToggleWindowCountBadge,
+    ToggleSystemTray,
     ToggleBounceAnimation,
     ToggleWindowZoom,
     ToggleSquircleIcons,
     ToggleLaunchAtStartup,
     InvokeTrayIcon(String),
+    ActivateTrayApp(crate::platform::tray_bridge::TrayAppItem),
     AddAppFromDialog,
     OpenSettings,
+    OpenTrayPopup { screen_x: i32, screen_y: i32 },
     OpenControlCenter { screen_x: i32, screen_y: i32 },
     OpenMenuBarDropdown { action: crate::render::menubar_renderer::MenuBarAction, screen_x: i32, screen_y: i32 },
     RestoreTaskbarAndQuit,

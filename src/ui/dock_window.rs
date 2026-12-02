@@ -14,7 +14,7 @@ use crate::platform::taskbar::{
     ensure_taskbar_hidden, hide_windows_taskbar, restore_windows_taskbar, toggle_windows_taskbar,
     AppBarEdge, AppBarReservation,
 };
-use crate::platform::tray_bridge::invoke_tray_icon;
+use crate::platform::tray_bridge::{activate_tray_item, invoke_tray_icon};
 use crate::platform::window_tracker::{
     any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
     friendly_app_name, get_window_flight_rects, hide_app_windows, is_group_foreground_live,
@@ -34,6 +34,7 @@ use crate::ui::context_menu::{ContextMenuEntry, ContextMenuItem, ContextMenuPopu
 use crate::ui::control_center::ControlCenterPopup;
 use crate::ui::settings_window::SettingsWindow;
 use crate::ui::stacks_popup::StacksPopup;
+use crate::ui::tray_popup::TrayPopup;
 use crate::ui::zoom_animator::WindowZoomAnimator;
 use crate::ui::{UiCommand, WM_MACDOCK_COMMAND};
 use std::path::Path;
@@ -86,6 +87,7 @@ pub struct DockApp {
     state: DockState,
     context_menu: Box<ContextMenuPopup>,
     stacks_popup: Box<StacksPopup>,
+    tray_popup: Box<TrayPopup>,
     control_center: Box<ControlCenterPopup>,
     settings_win: Box<SettingsWindow>,
     zoom_animator: WindowZoomAnimator,
@@ -178,6 +180,7 @@ impl DockApp {
 
             let context_menu = ContextMenuPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let stacks_popup = StacksPopup::new(gpu.clone())?;
+            let tray_popup = TrayPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let control_center =
                 ControlCenterPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let settings_win = SettingsWindow::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
@@ -221,6 +224,7 @@ impl DockApp {
                 state,
                 context_menu,
                 stacks_popup,
+                tray_popup,
                 control_center,
                 settings_win,
                 zoom_animator,
@@ -429,6 +433,7 @@ impl DockApp {
     fn any_popup_open(&self) -> bool {
         self.context_menu.is_visible()
             || self.stacks_popup.is_visible()
+            || self.tray_popup.is_visible()
             || self.control_center.is_visible()
     }
 
@@ -442,6 +447,8 @@ impl DockApp {
     fn build_slot_visual_specs(&mut self) -> Vec<SlotVisualSpec> {
         let dark = self.state.dark_mode;
         let squircle = self.state.config.macos_squircle_icons;
+        let show_minimized = self.state.config.show_minimized_windows;
+        let show_badge = self.state.config.show_window_count_badge;
         let mut specs = Vec::with_capacity(self.state.slots.len());
 
         for item in &self.state.slots {
@@ -452,6 +459,7 @@ impl DockApp {
                         key: "win11:start".into(),
                         kind: SlotKind::Icon,
                         running: false,
+                        badge_count: 0,
                         tooltip: Some("Start".into()),
                         icon: Some(icon),
                     });
@@ -472,7 +480,8 @@ impl DockApp {
                         key,
                         kind: SlotKind::Icon,
                         running: self.state.config.show_running_indicators && !windows.is_empty(),
-                        tooltip: Some(app.name.clone()),
+                        badge_count: compute_window_badge_count(windows, show_minimized, show_badge),
+                        tooltip: Some(format_app_tooltip(&app.name, windows, show_minimized)),
                         icon: Some(icon),
                     });
                 }
@@ -492,7 +501,8 @@ impl DockApp {
                         key,
                         kind: SlotKind::Icon,
                         running: self.state.config.show_running_indicators && !windows.is_empty(),
-                        tooltip: Some(name.clone()),
+                        badge_count: compute_window_badge_count(windows, show_minimized, show_badge),
+                        tooltip: Some(format_app_tooltip(name, windows, show_minimized)),
                         icon: Some(icon),
                     });
                 }
@@ -515,6 +525,7 @@ impl DockApp {
                         key,
                         kind: SlotKind::Icon,
                         running: false,
+                        badge_count: 0,
                         tooltip: Some(window.title.clone()),
                         icon: Some(icon),
                     });
@@ -526,7 +537,20 @@ impl DockApp {
                         key,
                         kind: SlotKind::Icon,
                         running: false,
+                        badge_count: 0,
                         tooltip: Some(folder.name.clone()),
+                        icon: Some(icon),
+                    });
+                }
+                DockSlotItem::SystemTray => {
+                    let key = if dark { "macos:tray:dark" } else { "macos:tray:light" }.to_string();
+                    let icon = self.state.icon_cache.get_tray_icon(dark);
+                    specs.push(SlotVisualSpec {
+                        key,
+                        kind: SlotKind::Icon,
+                        running: false,
+                        badge_count: 0,
+                        tooltip: item.tooltip_label(),
                         icon: Some(icon),
                     });
                 }
@@ -537,6 +561,7 @@ impl DockApp {
                         key,
                         kind: SlotKind::Icon,
                         running: false,
+                        badge_count: 0,
                         tooltip: item.tooltip_label(),
                         icon: Some(icon),
                     });
@@ -553,6 +578,7 @@ impl DockApp {
                         key,
                         kind: SlotKind::Icon,
                         running: false,
+                        badge_count: 0,
                         tooltip: item.tooltip_label(),
                         icon: Some(icon),
                     });
@@ -562,6 +588,7 @@ impl DockApp {
                         key: if *is_resize_divider { "sep:main" } else { "sep:sub" }.into(),
                         kind: SlotKind::Separator,
                         running: false,
+                        badge_count: 0,
                         tooltip: None,
                         icon: None,
                     });
@@ -571,6 +598,7 @@ impl DockApp {
                         key: "drag:gap".into(),
                         kind: SlotKind::DragGap,
                         running: false,
+                        badge_count: 0,
                         tooltip: None,
                         icon: None,
                     });
@@ -1336,10 +1364,22 @@ impl DockApp {
                 }
                 self.pending_window_refresh = true;
             }
+            DockSlotItem::SystemTray => {
+                if self.tray_popup.is_visible() {
+                    self.tray_popup.hide();
+                } else {
+                    self.control_center.hide();
+                    let (ax, ay) = self.slot_screen_top_center(hidx);
+                    let mon = self.state.active_monitor();
+                    self.tray_popup
+                        .show(ax, ay, mon.bounds, mon.dpi, self.state.dark_mode);
+                }
+            }
             DockSlotItem::ControlMenu => {
                 if self.control_center.is_visible() {
                     self.control_center.hide();
                 } else {
+                    self.tray_popup.hide();
                     let (ax, ay) = self.slot_screen_top_center(hidx);
                     let mon = self.state.active_monitor();
                     self.control_center.show(
@@ -1766,6 +1806,33 @@ impl DockApp {
                 destructive: false,
                 alt_destructive: false,
             }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Thu nhỏ cửa sổ vào icon ứng dụng".into(),
+                alt_label: None,
+                command: UiCommand::ToggleMinimizedWindows,
+                alt_command: None,
+                checked: !self.state.config.show_minimized_windows,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Báo số cửa sổ trên icon".into(),
+                alt_label: None,
+                command: UiCommand::ToggleWindowCountBadge,
+                alt_command: None,
+                checked: self.state.config.show_window_count_badge,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Hiện khay ứng dụng chạy nền (^ Tray)".into(),
+                alt_label: None,
+                command: UiCommand::ToggleSystemTray,
+                alt_command: None,
+                checked: self.state.config.show_system_tray,
+                destructive: false,
+                alt_destructive: false,
+            }),
             ContextMenuEntry::Separator,
             ContextMenuEntry::Item(ContextMenuItem {
                 label: "Dock Settings...".into(),
@@ -2057,7 +2124,39 @@ impl DockApp {
                     self.pending_window_refresh = true;
                 }
                 UiCommand::RestoreMinimized(h) => {
-                    focus_window(h);
+                    let mut animated = false;
+                    if self.state.config.window_zoom_animation {
+                        let slot_idx = self.state.slots.iter().position(|s| match s {
+                            DockSlotItem::MinimizedWindow { window } => window.hwnd == h,
+                            DockSlotItem::PinnedApp { windows, .. }
+                            | DockSlotItem::RunningApp { windows, .. } => {
+                                windows.iter().any(|w| w.hwnd == h)
+                            }
+                            _ => false,
+                        });
+                        if let Some(sidx) = slot_idx {
+                            let (dx, dy) = self.slot_screen_center(sidx);
+                            let mon = self.state.active_monitor();
+                            let icon_px =
+                                (self.state.config.icon_size * self.dpi_scale).round() as i32;
+                            if self.zoom_animator.start_restore(
+                                h,
+                                dx,
+                                dy,
+                                icon_px,
+                                mon.bounds,
+                                self.state.config.position,
+                                Some(self.visual_hwnd),
+                                self.state.config.genie_speed_secs,
+                            ) {
+                                self.set_high_fps(true);
+                                animated = true;
+                            }
+                        }
+                    }
+                    if !animated {
+                        focus_window(h);
+                    }
                     self.pending_window_refresh = true;
                 }
                 UiCommand::CloseWindow(h) => {
@@ -2155,6 +2254,16 @@ impl DockApp {
                     self.state.rebuild_slots();
                     save_needed = true;
                 }
+                UiCommand::ToggleWindowCountBadge => {
+                    self.state.config.show_window_count_badge =
+                        !self.state.config.show_window_count_badge;
+                    save_needed = true;
+                }
+                UiCommand::ToggleSystemTray => {
+                    self.state.config.show_system_tray = !self.state.config.show_system_tray;
+                    self.state.rebuild_slots();
+                    save_needed = true;
+                }
                 UiCommand::ToggleBounceAnimation => {
                     self.state.config.animate_opening_apps = !self.state.config.animate_opening_apps;
                     save_needed = true;
@@ -2169,6 +2278,10 @@ impl DockApp {
                 UiCommand::InvokeTrayIcon(name) => {
                     let _ = invoke_tray_icon(&name);
                 }
+                UiCommand::ActivateTrayApp(item) => {
+                    let _ = activate_tray_item(&item);
+                    self.pending_window_refresh = true;
+                }
                 UiCommand::OpenSettings => {
                     let mon = self.state.active_monitor();
                     self.settings_win.show(
@@ -2176,6 +2289,18 @@ impl DockApp {
                         self.state.dark_mode,
                         mon.bounds,
                         mon.dpi,
+                    );
+                }
+                UiCommand::OpenTrayPopup { screen_x, screen_y } => {
+                    let mon = monitor_at_point(&self.state.monitors, screen_x, screen_y)
+                        .cloned()
+                        .unwrap_or_else(|| self.state.active_monitor());
+                    self.tray_popup.show(
+                        screen_x,
+                        screen_y,
+                        mon.bounds,
+                        mon.dpi,
+                        self.state.dark_mode,
                     );
                 }
                 UiCommand::OpenControlCenter { screen_x, screen_y } => {
@@ -2269,6 +2394,10 @@ impl DockApp {
         let speed = self.state.config.genie_speed_secs;
 
         if all_minimized {
+            // Restore secondary minimized windows first so the primary Genie-animated window ends on top!
+            for &h in live_hwnds.iter().skip(1) {
+                focus_window(h);
+            }
             let first_hwnd = live_hwnds[0];
             let mut animated = false;
             if self.state.config.window_zoom_animation {
@@ -2291,7 +2420,7 @@ impl DockApp {
                 }
             }
             if !animated {
-                focus_app_windows(&live_hwnds);
+                focus_window(first_hwnd);
             }
             self.pending_window_refresh = true;
         } else if is_foreground {
@@ -2360,13 +2489,17 @@ impl DockApp {
                 .map_or(false, |(h, at)| h == hwnd_val && at.elapsed().as_millis() < 600);
             if !just_started_by_dock && self.state.config.window_zoom_animation {
                 if let Some(cached_rect) = self.state.last_window_rects.get(&hwnd_val).copied() {
-                    let app_slot = self.state.slots.iter().position(|s| match s {
-                        DockSlotItem::PinnedApp { windows, .. }
-                        | DockSlotItem::RunningApp { windows, .. } => {
-                            windows.iter().any(|w| w.hwnd == hwnd_val)
-                        }
-                        _ => false,
-                    });
+                    let app_slot = if !self.state.config.show_minimized_windows {
+                        self.state.slots.iter().position(|s| match s {
+                            DockSlotItem::PinnedApp { windows, .. }
+                            | DockSlotItem::RunningApp { windows, .. } => {
+                                windows.iter().any(|w| w.hwnd == hwnd_val)
+                            }
+                            _ => false,
+                        })
+                    } else {
+                        None
+                    };
                     let target_slot = app_slot.unwrap_or_else(|| {
                         self.state
                             .slots
@@ -2447,6 +2580,43 @@ impl Drop for DockApp {
     }
 }
 
+fn compute_window_badge_count(
+    windows: &[crate::platform::window_tracker::TrackedWindow],
+    show_minimized_windows: bool,
+    show_window_count_badge: bool,
+) -> u32 {
+    if !show_window_count_badge || windows.is_empty() {
+        return 0;
+    }
+    let total = windows.len() as u32;
+    let minimized = windows.iter().filter(|w| w.is_minimized).count() as u32;
+    if total >= 2 || (!show_minimized_windows && minimized > 0) {
+        total
+    } else {
+        0
+    }
+}
+
+fn format_app_tooltip(
+    app_name: &str,
+    windows: &[crate::platform::window_tracker::TrackedWindow],
+    show_minimized_windows: bool,
+) -> String {
+    let total = windows.len();
+    let minimized = windows.iter().filter(|w| w.is_minimized).count();
+    if total >= 2 {
+        if !show_minimized_windows && minimized > 0 {
+            format!("{} ({} cửa sổ · {} thu nhỏ)", app_name, total, minimized)
+        } else {
+            format!("{} ({} cửa sổ)", app_name, total)
+        }
+    } else if total == 1 && !show_minimized_windows && minimized == 1 {
+        format!("{} (1 thu nhỏ)", app_name)
+    } else {
+        app_name.to_string()
+    }
+}
+
 fn build_app_context_menu(
     app_name: &str,
     exe_path: &str,
@@ -2457,18 +2627,42 @@ fn build_app_context_menu(
     let mut rows = Vec::new();
 
     if !windows.is_empty() {
-        for w in windows.iter().take(6) {
-            let title = if w.title.is_empty() {
+        for w in windows.iter().take(12) {
+            let base_title = if w.title.is_empty() {
                 app_name.to_string()
             } else {
                 w.title.clone()
             };
+            let (label, command) = if w.is_minimized {
+                (
+                    format!("▾ {} (Thu nhỏ)", base_title),
+                    UiCommand::RestoreMinimized(w.hwnd),
+                )
+            } else {
+                (base_title, UiCommand::FocusWindow(w.hwnd))
+            };
             rows.push(ContextMenuEntry::Item(ContextMenuItem {
-                label: title,
+                label,
                 alt_label: None,
-                command: UiCommand::FocusWindow(w.hwnd),
+                command,
                 alt_command: None,
                 checked: w.is_foreground,
+                destructive: false,
+                alt_destructive: false,
+            }));
+        }
+        let minimized_hwnds: Vec<isize> = windows
+            .iter()
+            .filter(|w| w.is_minimized)
+            .map(|w| w.hwnd)
+            .collect();
+        if minimized_hwnds.len() >= 2 {
+            rows.push(ContextMenuEntry::Item(ContextMenuItem {
+                label: format!("Mở lại tất cả ({} cửa sổ thu nhỏ)", minimized_hwnds.len()),
+                alt_label: None,
+                command: UiCommand::ShowAppWindows(minimized_hwnds),
+                alt_command: None,
+                checked: false,
                 destructive: false,
                 alt_destructive: false,
             }));

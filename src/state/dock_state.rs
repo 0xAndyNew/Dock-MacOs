@@ -42,6 +42,8 @@ pub enum DockSlotItem {
         folder_index: usize,
         folder: PinnedFolder,
     },
+    /// Hidden & visible Windows background System Tray apps (`^` overflow icon right on the Dock!)
+    SystemTray,
     /// Unified macOS Control Center & System Menu (replaces the Top Menu Bar right inside the Dock!)
     ControlMenu,
     Trash {
@@ -58,6 +60,7 @@ impl DockSlotItem {
             DockSlotItem::RunningApp { name, .. } => Some(name.clone()),
             DockSlotItem::MinimizedWindow { window } => Some(window.title.clone()),
             DockSlotItem::FolderStack { folder, .. } => Some(folder.name.clone()),
+            DockSlotItem::SystemTray => Some("Khay ứng dụng chạy nền (^)".into()),
             DockSlotItem::ControlMenu => {
                 let st = unsafe { GetLocalTime() };
                 Some(format!("Control Center  {:02}:{:02}", st.wHour, st.wMinute))
@@ -410,7 +413,12 @@ impl DockState {
             });
         }
 
-        // 3c. Unified macOS Control Center / System Menu (moved from Top Bar right onto the Dock!)
+        // 3c. Background System Tray Overflow button (`^` for NVIDIA, Garena, EVKey, IDM, FxSound, UniKey...)
+        if self.config.show_system_tray {
+            slots.push(DockSlotItem::SystemTray);
+        }
+
+        // 3d. Unified macOS Control Center / System Menu (moved from Top Bar right onto the Dock!)
         slots.push(DockSlotItem::ControlMenu);
 
         // 3d. Recycle Bin (Trash — always anchored at far right like macOS)

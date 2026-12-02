@@ -123,6 +123,10 @@ fn default_genie_speed() -> f32 {
     0.38
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockConfig {
@@ -159,8 +163,14 @@ pub struct DockConfig {
     pub reserve_dock_work_area: bool,
     /// Show the optional macOS Top Menu Bar (disabled by default; integrated into Dock Control Menu)
     pub show_menu_bar: bool,
-    /// Show minimized windows in the right zone with live DWM thumbnails
+    /// Show minimized windows in the right zone with live DWM thumbnails (false = minimize into app icon)
     pub show_minimized_windows: bool,
+    /// Show window count badge on app icons (especially when multiple windows or minimized into icon)
+    #[serde(default = "default_true")]
+    pub show_window_count_badge: bool,
+    /// Show dedicated System Tray overflow button (`^`) on the Dock for background apps (NVIDIA, IDM, EVKey, Zalo...)
+    #[serde(default = "default_true")]
+    pub show_system_tray: bool,
     /// Show running unpinned apps in a separate middle section
     pub show_recent_apps: bool,
     /// Show bounce animation when launching applications
@@ -206,6 +216,8 @@ impl Default for DockConfig {
             reserve_dock_work_area: true,
             show_menu_bar: false,
             show_minimized_windows: false, // Minimize into the app's own Dock icon (clean macOS style!)
+            show_window_count_badge: true, // Show window count badge on app icons
+            show_system_tray: true,        // Show `^` System Tray icon on Dock for background tray apps
             show_recent_apps: true,
             animate_opening_apps: true,
             window_zoom_animation: true,

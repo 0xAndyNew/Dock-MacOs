@@ -1,6 +1,8 @@
 use super::{from_wide_slice, to_wide};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HLOCAL};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use windows::core::{s, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::WiFi::{
@@ -9,6 +11,7 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
@@ -27,6 +30,9 @@ pub struct SystemStatus {
     pub wifi_connected: bool,
     pub wifi_ssid: String,
     pub wifi_signal: u32, // 0..100
+    pub bluetooth_enabled: bool,
+    pub bluetooth_device: String,
+    pub bluetooth_connected_count: u32,
     pub has_battery: bool,
     pub battery_percent: u8,
     pub battery_charging: bool,
@@ -36,6 +42,7 @@ pub struct SystemStatus {
 pub fn query_system_status() -> SystemStatus {
     let (volume_percent, muted) = get_master_volume().unwrap_or((0.5, false));
     let (wifi_connected, wifi_ssid, wifi_signal) = get_wifi_status();
+    let (bluetooth_enabled, bluetooth_device, bluetooth_connected_count) = get_bluetooth_status();
     let (has_battery, battery_percent, battery_charging) = get_battery_status();
     let input_lang = get_input_language();
 
@@ -45,6 +52,9 @@ pub fn query_system_status() -> SystemStatus {
         wifi_connected,
         wifi_ssid,
         wifi_signal,
+        bluetooth_enabled,
+        bluetooth_device,
+        bluetooth_connected_count,
         has_battery,
         battery_percent,
         battery_charging,
@@ -246,7 +256,179 @@ pub fn system_shutdown() {
     }
 }
 
-#[allow(dead_code)]
-fn _keep_from_wide_used(s: &[u16]) -> String {
-    from_wide_slice(s)
+pub fn open_bluetooth_settings() {
+    super::shell_open("ms-settings:bluetooth", None);
+}
+
+pub fn open_night_light_settings() {
+    super::shell_open("ms-settings:nightlight", None);
+}
+
+pub fn open_display_settings() {
+    super::shell_open("ms-settings:display", None);
+}
+
+pub fn open_nearby_sharing_settings() {
+    super::shell_open("ms-settings:nearbysharing", None);
+}
+
+pub fn open_focus_settings() {
+    super::shell_open("ms-settings:quiethours", None);
+}
+
+pub fn open_hotspot_settings() {
+    super::shell_open("ms-settings:network-mobilehotspot", None);
+}
+
+pub fn open_airplane_settings() {
+    super::shell_open("ms-settings:network-airplanemode", None);
+}
+
+pub fn open_energy_saver_settings() {
+    super::shell_open("ms-settings:powersleep", None);
+}
+
+pub fn open_accessibility_settings() {
+    super::shell_open("ms-settings:easeofaccess", None);
+}
+
+pub fn open_sound_settings() {
+    super::shell_open("ms-settings:sound", None);
+}
+
+#[repr(C)]
+struct BtFindRadioParams {
+    dw_size: u32,
+}
+
+#[repr(C)]
+struct BtDeviceSearchParams {
+    dw_size: u32,
+    f_return_authenticated: i32,
+    f_return_remembered: i32,
+    f_return_unknown: i32,
+    f_return_connected: i32,
+    f_issue_inquiry: i32,
+    c_timeout_multiplier: u8,
+    h_radio: HANDLE,
+}
+
+#[repr(C)]
+struct BtSystemTime {
+    fields: [u16; 8],
+}
+
+#[repr(C)]
+struct BtDeviceInfo {
+    dw_size: u32,
+    address: u64,
+    ul_class_of_device: u32,
+    f_connected: i32,
+    f_remembered: i32,
+    f_authenticated: i32,
+    st_last_seen: BtSystemTime,
+    st_last_used: BtSystemTime,
+    sz_name: [u16; 248],
+}
+
+type BtFindFirstRadioFn =
+    unsafe extern "system" fn(*const BtFindRadioParams, *mut HANDLE) -> *mut c_void;
+type BtFindRadioCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type BtFindFirstDeviceFn =
+    unsafe extern "system" fn(*const BtDeviceSearchParams, *mut BtDeviceInfo) -> *mut c_void;
+type BtFindNextDeviceFn = unsafe extern "system" fn(*mut c_void, *mut BtDeviceInfo) -> i32;
+type BtFindDeviceCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+struct BtApi {
+    find_first_radio: BtFindFirstRadioFn,
+    find_radio_close: BtFindRadioCloseFn,
+    find_first_device: Option<BtFindFirstDeviceFn>,
+    find_next_device: Option<BtFindNextDeviceFn>,
+    find_device_close: Option<BtFindDeviceCloseFn>,
+}
+
+fn load_bluetooth_api() -> Option<&'static BtApi> {
+    static BT_API: OnceLock<Option<BtApi>> = OnceLock::new();
+    BT_API
+        .get_or_init(|| unsafe {
+            let primary = to_wide("BluetoothAPIs.dll");
+            let fallback = to_wide("bthprops.cpl");
+            let hmod = LoadLibraryW(PCWSTR(primary.as_ptr()))
+                .or_else(|_| LoadLibraryW(PCWSTR(fallback.as_ptr())))
+                .ok()?;
+            let first_radio = GetProcAddress(hmod, s!("BluetoothFindFirstRadio"))?;
+            let close_radio = GetProcAddress(hmod, s!("BluetoothFindRadioClose"))?;
+            let first_dev = GetProcAddress(hmod, s!("BluetoothFindFirstDevice"))
+                .map(|p| std::mem::transmute::<_, BtFindFirstDeviceFn>(p));
+            let next_dev = GetProcAddress(hmod, s!("BluetoothFindNextDevice"))
+                .map(|p| std::mem::transmute::<_, BtFindNextDeviceFn>(p));
+            let close_dev = GetProcAddress(hmod, s!("BluetoothFindDeviceClose"))
+                .map(|p| std::mem::transmute::<_, BtFindDeviceCloseFn>(p));
+            Some(BtApi {
+                find_first_radio: std::mem::transmute(first_radio),
+                find_radio_close: std::mem::transmute(close_radio),
+                find_first_device: first_dev,
+                find_next_device: next_dev,
+                find_device_close: close_dev,
+            })
+        })
+        .as_ref()
+}
+
+pub fn get_bluetooth_status() -> (bool, String, u32) {
+    let Some(api) = load_bluetooth_api() else {
+        return (false, String::new(), 0);
+    };
+    unsafe {
+        let params = BtFindRadioParams {
+            dw_size: std::mem::size_of::<BtFindRadioParams>() as u32,
+        };
+        let mut radio = HANDLE::default();
+        let find_handle = (api.find_first_radio)(&params, &mut radio);
+        if find_handle.is_null() {
+            return (false, String::new(), 0);
+        }
+
+        let mut first_device = String::new();
+        let mut connected_count = 0u32;
+
+        if let (Some(find_first_dev), Some(find_next_dev), Some(close_dev)) =
+            (api.find_first_device, api.find_next_device, api.find_device_close)
+        {
+            let search = BtDeviceSearchParams {
+                dw_size: std::mem::size_of::<BtDeviceSearchParams>() as u32,
+                f_return_authenticated: 0,
+                f_return_remembered: 0,
+                f_return_unknown: 0,
+                f_return_connected: 1,
+                f_issue_inquiry: 0,
+                c_timeout_multiplier: 0,
+                h_radio: HANDLE::default(),
+            };
+            let mut info: BtDeviceInfo = std::mem::zeroed();
+            info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
+            let dev_find = find_first_dev(&search, &mut info);
+            if !dev_find.is_null() {
+                for _ in 0..32 {
+                    if info.f_connected != 0 {
+                        connected_count += 1;
+                        if first_device.is_empty() {
+                            first_device = from_wide_slice(&info.sz_name);
+                        }
+                    }
+                    info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
+                    if find_next_dev(dev_find, &mut info) == 0 {
+                        break;
+                    }
+                }
+                let _ = close_dev(dev_find);
+            }
+        }
+
+        if !radio.0.is_null() && radio.0 != (-1isize as *mut c_void) {
+            let _ = CloseHandle(radio);
+        }
+        let _ = (api.find_radio_close)(find_handle);
+        (true, first_device, connected_count)
+    }
 }

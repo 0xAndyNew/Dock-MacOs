@@ -608,3 +608,88 @@ pub fn macos_terminal_icon() -> IconImage {
         premul_bgra: bgra,
     }
 }
+
+
+/// Sleek macOS squircle icon for the hidden background System Tray (`^` chevron + 3 mini dots).
+pub fn macos_tray_icon(dark_mode: bool) -> IconImage {
+    let size = ICON_SZ;
+    let mut bgra = vec![0u8; (size * size * 4) as usize];
+    let half = size as f32 * 0.5;
+    let rad = half * 0.88;
+
+    let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let abx = bx - ax;
+        let aby = by - ay;
+        let denom = (abx * abx + aby * aby).max(1e-6);
+        let t = (((px - ax) * abx + (py - ay) * aby) / denom).clamp(0.0, 1.0);
+        let cx = ax + abx * t;
+        let cy = ay + aby * t;
+        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+    };
+
+    for y in 0..size {
+        let fy = y as f32 + 0.5;
+        let ny = (fy - half) / rad;
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let mask = squircle_mask(fx, fy, half, rad);
+            if mask <= 0.0 {
+                continue;
+            }
+            let nx = (fx - half) / rad;
+            let idx = ((y * size + x) * 4) as usize;
+            let vt = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+
+            let (r, g, b) = if dark_mode {
+                let v = 0.25 - 0.09 * vt;
+                (v, v + 0.01, v + 0.03)
+            } else {
+                let v = 0.96 - 0.08 * vt;
+                (v, v, (v + 0.02).min(1.0))
+            };
+            blend_premul(&mut bgra[idx..idx + 4], r, g, b, mask * 0.96);
+
+            // Crisp specular outer rim
+            let inner = squircle_mask(fx, fy, half, rad - 1.8);
+            let rim = (mask - inner).clamp(0.0, 1.0);
+            if rim > 0.02 {
+                blend_premul(
+                    &mut bgra[idx..idx + 4],
+                    1.0,
+                    1.0,
+                    1.0,
+                    rim * if dark_mode { 0.26 } else { 0.60 },
+                );
+            }
+
+            // Upward chevron `^` centered slightly above middle
+            let d1 = dist_seg(nx, ny, -0.34, 0.06, 0.0, -0.28);
+            let d2 = dist_seg(nx, ny, 0.0, -0.28, 0.34, 0.06);
+            let dc = d1.min(d2);
+            let chev_a = ((0.085 - dc) * 38.0).clamp(0.0, 1.0);
+            if chev_a > 0.0 {
+                let (cr, cg, cb) = if dark_mode {
+                    (0.95, 0.97, 1.0)
+                } else {
+                    (0.14, 0.16, 0.22)
+                };
+                blend_premul(&mut bgra[idx..idx + 4], cr, cg, cb, chev_a * mask);
+            }
+
+            // 3 subtle macOS blue indicator dots underneath representing background tray apps
+            for &dx_dot in &[-0.28_f32, 0.0, 0.28] {
+                let dd = ((nx - dx_dot).powi(2) + (ny - 0.34).powi(2)).sqrt();
+                let da = ((0.082 - dd) * 38.0).clamp(0.0, 1.0);
+                if da > 0.0 {
+                    blend_premul(&mut bgra[idx..idx + 4], 0.12, 0.56, 1.0, da * 0.92 * mask);
+                }
+            }
+        }
+    }
+
+    IconImage {
+        width: size,
+        height: size,
+        premul_bgra: bgra,
+    }
+}
