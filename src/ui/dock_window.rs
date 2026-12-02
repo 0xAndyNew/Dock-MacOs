@@ -20,7 +20,8 @@ use crate::platform::tray_bridge::{
 };
 use crate::platform::window_tracker::{
     any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
-    friendly_app_name, get_window_flight_rects, hide_app_windows, is_group_foreground_live,
+    friendly_app_name, get_window_flight_rects, hide_app_windows,
+    is_any_fullscreen_game_foreground, is_fullscreen_game_on_monitor, is_group_foreground_live,
     is_window_minimized_live, is_window_valid_live, live_foreground_overlaps_rect,
     minimize_window, normalize_app_key, query_process_aumid, quit_app_windows,
     set_dwm_transitions_disabled, show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
@@ -59,13 +60,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, WindowFromPoint, EVENT_SYSTEM_MINIMIZESTART,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint,
+    EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE,
+    SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
+    WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_FRAME: usize = 1;
@@ -116,6 +117,8 @@ pub struct DockApp {
     last_frame: Instant,
     high_fps_active: bool,
     pending_window_refresh: bool,
+    fullscreen_suppressed: bool,
+    input_hwnd_hidden: bool,
     recent_dock_minimized: Option<(isize, Instant)>,
     calmed_windows: Vec<isize>,
 }
@@ -268,6 +271,8 @@ impl DockApp {
                 last_frame: Instant::now(),
                 high_fps_active: true,
                 pending_window_refresh: false,
+                fullscreen_suppressed: false,
+                input_hwnd_hidden: false,
                 recent_dock_minimized: None,
                 calmed_windows: Vec::new(),
             });
@@ -362,8 +367,19 @@ impl DockApp {
     }
 
     /// Sizes `input_hwnd` strictly around the active Dock pill + current magnification rise
-    /// (or a 4px reveal strip at the screen edge when hidden). Eliminates flaky `WM_NCHITTEST`!
+    /// (or a 2px reveal strip at the screen edge when hidden). Hides `input_hwnd` completely
+    /// when a fullscreen/borderless game is active so zero bottom-edge clicks or mouse-pans are stolen!
     fn sync_input_window_bounds(&mut self, pill: ScenePillDips) {
+        if self.fullscreen_suppressed {
+            if !self.input_hwnd_hidden {
+                unsafe {
+                    let _ = ShowWindow(self.input_hwnd, SW_HIDE);
+                }
+                self.input_hwnd_hidden = true;
+            }
+            return;
+        }
+
         let mon = self.state.active_monitor();
         let scale = self.dpi_scale;
         let vis = self.state.visibility_slide.value;
@@ -423,13 +439,15 @@ impl DockApp {
             }
         };
 
-        let changed = (desired.left - self.input_bounds.left).abs() >= 2
+        let changed = self.input_hwnd_hidden
+            || (desired.left - self.input_bounds.left).abs() >= 2
             || (desired.top - self.input_bounds.top).abs() >= 2
             || (desired.right - self.input_bounds.right).abs() >= 2
             || (desired.bottom - self.input_bounds.bottom).abs() >= 2;
 
         if changed {
             self.input_bounds = desired;
+            self.input_hwnd_hidden = false;
             unsafe {
                 let _ = SetWindowPos(
                     self.input_hwnd,
@@ -463,6 +481,14 @@ impl DockApp {
             || self.tray_popup.is_visible()
             || self.spotlight.is_visible()
             || self.control_center.is_visible()
+    }
+
+    fn hide_all_popups(&mut self) {
+        self.context_menu.hide();
+        self.stacks_popup.hide();
+        self.tray_popup.hide();
+        self.spotlight.hide();
+        self.control_center.hide();
     }
 
     fn reregister_spotlight_hotkey(&mut self) -> bool {
@@ -999,7 +1025,7 @@ impl DockApp {
         let pos = self.state.config.position;
         let active_mon = self.state.active_monitor();
 
-        // Multi-monitor follow cursor to bottom edge
+        // Multi-monitor follow cursor to bottom edge (never jump onto a monitor running a fullscreen game!)
         if self.state.config.multi_monitor == MultiMonitorMode::FollowMouse
             && self.state.monitors.len() > 1
             && self.state.internal_drag.is_none()
@@ -1013,7 +1039,9 @@ impl DockApp {
                 .position(|m| m.bounds.contains(pt.x, pt.y))
             {
                 if cidx != self.state.active_monitor_idx {
-                    if self.state.monitors[cidx].is_cursor_at_edge(pt.x, pt.y, pos, 3) {
+                    if self.state.monitors[cidx].is_cursor_at_edge(pt.x, pt.y, pos, 3)
+                        && !is_fullscreen_game_on_monitor(self.state.monitors[cidx].bounds)
+                    {
                         let now = Instant::now();
                         match self.state.monitor_switch_candidate {
                             Some((idx, since)) if idx == cidx => {
@@ -1037,6 +1065,36 @@ impl DockApp {
                     self.state.monitor_switch_candidate = None;
                 }
             }
+        }
+
+        // 0. Fullscreen / Borderless Game suppression: never pop up the Dock, popups, or 2px input strip over games!
+        let in_fullscreen_game = is_fullscreen_game_on_monitor(active_mon.bounds);
+        if in_fullscreen_game != self.fullscreen_suppressed {
+            self.fullscreen_suppressed = in_fullscreen_game;
+            if in_fullscreen_game {
+                self.hide_all_popups();
+                self.state.mouse_over_dock = false;
+                self.state.hovered_divider = false;
+                self.state.reveal_edge_since = None;
+                if !self.input_hwnd_hidden {
+                    unsafe {
+                        let _ = ShowWindow(self.input_hwnd, SW_HIDE);
+                    }
+                    self.input_hwnd_hidden = true;
+                }
+            }
+            self.set_high_fps(true);
+        }
+
+        if self.fullscreen_suppressed {
+            self.state.reveal_edge_since = None;
+            self.state.mouse_over_dock = false;
+            self.state.hovered_divider = false;
+            if !self.state.is_dock_hidden_target {
+                self.state.is_dock_hidden_target = true;
+                self.set_high_fps(true);
+            }
+            return;
         }
 
         // 1. FIRST verify whether the pointer is genuinely still over our visible Dock input window.
@@ -3177,7 +3235,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     app.state.config.hide_windows_taskbar = hidden;
                     return LRESULT(0);
                 } else if wparam.0 as i32 == HOTKEY_SPOTLIGHT {
-                    app.toggle_spotlight();
+                    if !is_any_fullscreen_game_foreground(&app.state.monitors) {
+                        app.toggle_spotlight();
+                    }
                     return LRESULT(0);
                 }
             }

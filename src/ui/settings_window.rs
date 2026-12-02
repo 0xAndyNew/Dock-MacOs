@@ -79,6 +79,8 @@ enum SettingCtrl {
     HideTaskbarToggle,
     ReserveWorkAreaToggle,
     StartupToggle,
+    // Persistent Footer
+    RestoreQuitBtn,
 }
 
 /// Authentic macOS System Settings window with 2 clean tabs ("Dock & Giao diện" and "Tìm kiếm & Hệ thống"),
@@ -178,7 +180,7 @@ impl SettingsWindow {
                 recording_hotkey: false,
                 dpi_scale: 1.0,
                 w_dips: 530.0,
-                h_dips: 616.0,
+                h_dips: 658.0,
                 visible: false,
                 dragging_slider: None,
                 hits: Vec::new(),
@@ -721,6 +723,47 @@ impl SettingsWindow {
                 }
             }
 
+            // Persistent Footer: Restore Windows Taskbar & Quit (relocated from Control Center)
+            let sep_y = self.h_dips - 54.0;
+            if let Ok(b) = dc.CreateSolidColorBrush(&border, None) {
+                dc.DrawLine(
+                    D2D_POINT_2F { x: x_l, y: sep_y },
+                    D2D_POINT_2F { x: x_r, y: sep_y },
+                    &b,
+                    1.0,
+                    None,
+                );
+            }
+            let quit_r = D2D_RECT_F {
+                left: x_l,
+                top: self.h_dips - 46.0,
+                right: x_r,
+                bottom: self.h_dips - 12.0,
+            };
+            let quit_rr = D2D1_ROUNDED_RECT {
+                rect: quit_r,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            };
+            if let Ok(b) = dc.CreateSolidColorBrush(&rgba(1.0, 0.30, 0.28, 0.14), None) {
+                dc.FillRoundedRectangle(&quit_rr, &b);
+            }
+            if let Ok(b) = dc.CreateSolidColorBrush(&rgba(1.0, 0.34, 0.32, 0.38), None) {
+                dc.DrawRoundedRectangle(&quit_rr, &b, 1.0, None);
+            }
+            if let Ok(db) = dc.CreateSolidColorBrush(&rgba(1.0, 0.34, 0.32, 0.96), None) {
+                let qw = to_wide("Khôi phục Windows Taskbar & Thoát (Restore & Quit)");
+                dc.DrawText(
+                    &qw[..qw.len().saturating_sub(1)],
+                    &self.pill_fmt,
+                    &quit_r,
+                    &db,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+            self.hits.push((SettingCtrl::RestoreQuitBtn, quit_r));
+
             let _ = dc.EndDraw(None, None);
         }
         surf.present(false);
@@ -921,6 +964,11 @@ impl SettingsWindow {
                     SettingCtrl::RebuildIndexBtn => {
                         self.is_indexing = true;
                         self.emit(UiCommand::RebuildSearchIndex);
+                    }
+                    SettingCtrl::RestoreQuitBtn => {
+                        self.hide();
+                        self.emit(UiCommand::RestoreTaskbarAndQuit);
+                        return;
                     }
                 }
                 self.render();

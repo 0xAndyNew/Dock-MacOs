@@ -75,7 +75,6 @@ enum CcControl {
     // Footer
     SettingsButton,
     LockButton,
-    QuitButton,
 }
 
 /// Unified macOS Tahoe + Windows 11 Control Center anchored directly on the Dock.
@@ -926,28 +925,21 @@ impl ControlCenterPopup {
             }
             y += 58.0;
 
-            // === 6. Footer: Cài đặt | Khóa | Khôi phục & Thoát ===
-            let set_r = D2D_RECT_F { left: 12.0, top: y, right: 124.0, bottom: y + 36.0 };
-            let lock_r = D2D_RECT_F { left: 130.0, top: y, right: 208.0, bottom: y + 36.0 };
-            let quit_r = D2D_RECT_F { left: 214.0, top: y, right: self.w_dips - 12.0, bottom: y + 36.0 };
+            // === 6. Footer: Cài đặt | Khóa màn hình ===
+            let set_r = D2D_RECT_F { left: 12.0, top: y, right: 174.0, bottom: y + 36.0 };
+            let lock_r = D2D_RECT_F { left: 182.0, top: y, right: self.w_dips - 12.0, bottom: y + 36.0 };
             if let Ok(b) = dc.CreateSolidColorBrush(&card_bg, None) {
                 dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: set_r, radiusX: 9.0, radiusY: 9.0 }, &b);
                 dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: lock_r, radiusX: 9.0, radiusY: 9.0 }, &b);
-                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: quit_r, radiusX: 9.0, radiusY: 9.0 }, &b);
             }
             if let Ok(fb) = dc.CreateSolidColorBrush(&fg, None) {
                 let sw = to_wide("⚙ Cài đặt");
                 dc.DrawText(&sw[..sw.len().saturating_sub(1)], &self.center_fmt, &set_r, &fb, Default::default(), Default::default());
-                let lw = to_wide("🔒 Khóa");
+                let lw = to_wide("🔒 Khóa màn hình");
                 dc.DrawText(&lw[..lw.len().saturating_sub(1)], &self.center_fmt, &lock_r, &fb, Default::default(), Default::default());
-            }
-            if let Ok(db) = dc.CreateSolidColorBrush(&rgba(1.0, 0.34, 0.32, 0.96), None) {
-                let qw = to_wide("Restore & Quit");
-                dc.DrawText(&qw[..qw.len().saturating_sub(1)], &self.center_fmt, &quit_r, &db, Default::default(), Default::default());
             }
             self.hits.push((CcControl::SettingsButton, set_r));
             self.hits.push((CcControl::LockButton, lock_r));
-            self.hits.push((CcControl::QuitButton, quit_r));
 
             let _ = dc.EndDraw(None, None);
         }
@@ -1087,10 +1079,6 @@ impl ControlCenterPopup {
                     CcControl::LockButton => {
                         self.hide();
                         lock_screen();
-                    }
-                    CcControl::QuitButton => {
-                        self.hide();
-                        self.emit(UiCommand::RestoreTaskbarAndQuit);
                     }
                 }
                 return;

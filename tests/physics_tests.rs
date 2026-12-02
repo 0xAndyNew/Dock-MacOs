@@ -158,3 +158,38 @@ fn multi_monitor_negative_coordinates_and_intelligent_autohide() {
     };
     assert!(any_window_overlaps_or_fullscreen(&[overlapping], dock_rect, mon2.bounds));
 }
+
+#[test]
+fn fullscreen_game_classifier_distinguishes_games_from_maximized_apps() {
+    use macdock::platform::window_tracker::is_borderless_fullscreen_window;
+
+    let mon = RectI::new(0, 0, 1920, 1080);
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+
+    // 1. Normal maximized Chrome/VS Code covering full monitor (when Windows Taskbar is hidden) -> NOT a game!
+    assert!(!is_borderless_fullscreen_window(
+        mon,
+        mon,
+        WS_CAPTION | WS_THICKFRAME,
+        true,
+        false,
+    ));
+
+    // 2. Borderless fullscreen game (e.g. League of Legends / Valorant with WS_POPUP, no caption) -> TRUE!
+    assert!(is_borderless_fullscreen_window(mon, mon, WS_POPUP, false, false));
+
+    // 3. Fullscreen app reporting QUNS_BUSY without being standard maximized -> TRUE!
+    assert!(is_borderless_fullscreen_window(
+        mon,
+        mon,
+        WS_CAPTION | WS_THICKFRAME,
+        false,
+        true,
+    ));
+
+    // 4. Windowed game (smaller than monitor) -> FALSE!
+    let windowed = RectI::new(160, 90, 1760, 990);
+    assert!(!is_borderless_fullscreen_window(windowed, mon, WS_POPUP, false, true));
+}

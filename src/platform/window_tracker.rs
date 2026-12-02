@@ -1,3 +1,4 @@
+use super::monitors::MonitorInfo;
 use super::{from_wide_slice, to_wide, RectI};
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,15 +16,19 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER,
-    GWL_EXSTYLE, GW_OWNER, OBJID_WINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -447,6 +452,96 @@ pub fn live_foreground_overlaps_rect(dock_rect: RectI, monitor_bounds: RectI) ->
             && rect.bottom >= monitor_bounds.bottom - 2;
         covers_monitor || rect.intersects(&dock_rect)
     }
+}
+
+/// Pure classifier distinguishing a true fullscreen / borderless-fullscreen game or media app
+/// from a normal maximized desktop window (e.g. Chrome/VS Code maximized while the Windows Taskbar is hidden).
+pub fn is_borderless_fullscreen_window(
+    rect: RectI,
+    monitor_bounds: RectI,
+    style: u32,
+    is_zoomed: bool,
+    quns_busy: bool,
+) -> bool {
+    let covers_monitor = rect.left <= monitor_bounds.left + 2
+        && rect.top <= monitor_bounds.top + 2
+        && rect.right >= monitor_bounds.right - 2
+        && rect.bottom >= monitor_bounds.bottom - 2;
+    if !covers_monitor {
+        return false;
+    }
+    const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+    const WS_THICKFRAME_MASK: u32 = 0x0004_0000;
+    let has_standard_chrome =
+        (style & WS_CAPTION_MASK) == WS_CAPTION_MASK && (style & WS_THICKFRAME_MASK) != 0;
+    !has_standard_chrome || (quns_busy && !is_zoomed)
+}
+
+/// Returns `true` when an exclusive Direct3D fullscreen or borderless-fullscreen game/app
+/// is currently the live foreground window on `monitor_bounds`.
+pub fn is_fullscreen_game_on_monitor(monitor_bounds: RectI) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null()
+            || !IsWindow(fg).as_bool()
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || is_window_cloaked(fg)
+        {
+            return false;
+        }
+        let own_pid = GetCurrentProcessId();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+        let cls = get_window_class(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+        ) {
+            return false;
+        }
+
+        let rect = get_extended_window_rect(fg);
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return false;
+        }
+
+        let quns = SHQueryUserNotificationState().ok();
+        let is_d3d_fullscreen = quns == Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        let is_quns_busy = quns == Some(QUNS_BUSY);
+
+        // Verify the foreground window actually resides on this monitor before suppressing
+        let cx = (rect.left + rect.right) / 2;
+        let cy = (rect.top + rect.bottom) / 2;
+        if !monitor_bounds.contains(cx, cy) {
+            return false;
+        }
+        if is_d3d_fullscreen {
+            return true;
+        }
+
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let zoomed = IsZoomed(fg).as_bool();
+        is_borderless_fullscreen_window(rect, monitor_bounds, style, zoomed, is_quns_busy)
+    }
+}
+
+/// Returns `true` when a fullscreen/borderless game is currently active in the foreground
+/// on any connected monitor (used to block accidental Spotlight hotkey triggers inside games).
+pub fn is_any_fullscreen_game_foreground(monitors: &[MonitorInfo]) -> bool {
+    monitors
+        .iter()
+        .any(|m| is_fullscreen_game_on_monitor(m.bounds))
 }
 
 /// Checks if any visible non-minimized user window overlaps `dock_rect` OR is fullscreen on `monitor_bounds`.
