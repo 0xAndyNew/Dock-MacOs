@@ -7,7 +7,8 @@ use crate::platform::monitors::{enumerate_monitors, MonitorInfo};
 use crate::platform::recycle_bin::{query_recycle_bin, RecycleBinStatus};
 use crate::platform::system_info::{query_system_status, SystemStatus};
 use crate::platform::window_tracker::{
-    enumerate_app_windows, get_foreground_app_info, normalize_app_key, TrackedWindow,
+    enumerate_app_windows, friendly_app_name, get_foreground_app_info, normalize_app_key,
+    TrackedWindow,
 };
 use crate::platform::{
     extract_process_start_exe, is_windows_dark_mode, resolve_shortcut_target, RectI,
@@ -31,6 +32,7 @@ pub enum DockSlotItem {
         app_key: String,
         name: String,
         exe_path: String,
+        aumid: Option<String>,
         windows: Vec<TrackedWindow>,
     },
     Separator {
@@ -105,6 +107,7 @@ pub struct InternalDragState {
     pub slot_index: usize,
     pub label: String,
     pub exe_path: String,
+    pub aumid: Option<String>,
     pub icon_key: String,
     pub start_screen_x: i32,
     pub start_screen_y: i32,
@@ -305,6 +308,89 @@ impl DockState {
         }
     }
 
+    pub fn start_pin_bounce(&mut self, app_key: &str) {
+        if self.config.animate_opening_apps {
+            self.bounces.insert(
+                app_key.to_string(),
+                BounceAnimation::pin_confirm(self.config.icon_size),
+            );
+        }
+    }
+
+    fn resolve_lnk_cached(&mut self, path: &str) -> Option<(String, Option<String>)> {
+        let key = normalize_app_key(path);
+        if key.ends_with(".lnk") {
+            self.resolved_links
+                .entry(key)
+                .or_insert_with(|| resolve_shortcut_target(path))
+                .clone()
+        } else {
+            None
+        }
+    }
+
+    /// Finds an already-pinned app matching `candidate` by exact path, AUMID, resolved `.lnk` target,
+    /// `--processStart` target, or known Windows launcher alias (`wt.exe` <-> `windowsterminal.exe`,
+    /// `ms-settings:` <-> `systemsettings.exe`).
+    pub fn find_matching_pinned_index(&mut self, candidate: &PinnedApp) -> Option<usize> {
+        let cand_key = normalize_app_key(&candidate.path);
+        let cand_aumid = aumid_from_pinned(candidate);
+        let cand_lnk = self.resolve_lnk_cached(&candidate.path);
+        let cand_stems = pinned_app_candidate_stems(candidate, cand_lnk.as_ref());
+
+        let pinned_snapshot = self.config.pinned_apps.clone();
+        for (idx, existing) in pinned_snapshot.iter().enumerate() {
+            let ex_key = normalize_app_key(&existing.path);
+            if ex_key == cand_key {
+                return Some(idx);
+            }
+            if let (Some(ref ca), Some(ref ea)) = (&cand_aumid, &aumid_from_pinned(existing)) {
+                if ca.eq_ignore_ascii_case(ea) {
+                    return Some(idx);
+                }
+            }
+            let ex_lnk = self.resolve_lnk_cached(&existing.path);
+            if let Some((ref target, _)) = ex_lnk {
+                if normalize_app_key(target) == cand_key {
+                    return Some(idx);
+                }
+            }
+            if let Some((ref target, _)) = cand_lnk {
+                if normalize_app_key(target) == ex_key {
+                    return Some(idx);
+                }
+            }
+            let ex_stems = pinned_app_candidate_stems(existing, ex_lnk.as_ref());
+            if cand_stems
+                .iter()
+                .any(|cs| ex_stems.iter().any(|es| cs.eq_ignore_ascii_case(es)))
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Pins `candidate` into `config.pinned_apps` (optionally at `insert_at`) with full deduplication.
+    /// Returns `Some(pinned_index)` if a new entry was inserted, or `None` if it was already pinned
+    /// (backfilling `aumid` on the existing entry when newly discovered).
+    pub fn pin_app(&mut self, candidate: PinnedApp, insert_at: Option<usize>) -> Option<usize> {
+        if let Some(existing_idx) = self.find_matching_pinned_index(&candidate) {
+            if let Some(existing) = self.config.pinned_apps.get_mut(existing_idx) {
+                if existing.aumid.is_none() && candidate.aumid.is_some() {
+                    existing.aumid = candidate.aumid;
+                }
+            }
+            return None;
+        }
+        let idx = insert_at
+            .unwrap_or(self.config.pinned_apps.len())
+            .min(self.config.pinned_apps.len());
+        self.config.pinned_apps.insert(idx, candidate);
+        self.rebuild_slots();
+        Some(idx)
+    }
+
     pub fn rebuild_slots(&mut self) {
         let mut slots = Vec::new();
 
@@ -322,28 +408,42 @@ impl DockState {
         slots.push(DockSlotItem::StartMenu);
 
         // 1. Left Zone: Pinned Applications
-        for (idx, pinned) in self.config.pinned_apps.iter().enumerate() {
+        let pinned_snapshot = self.config.pinned_apps.clone();
+        for (idx, pinned) in pinned_snapshot.iter().enumerate() {
             if insert_gap == Some(idx) {
                 slots.push(DockSlotItem::ExternalDragGap);
             }
             let key = normalize_app_key(&pinned.path);
-            let pinned_file_name = Path::new(&pinned.path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase());
+            let pinned_aumid = aumid_from_pinned(pinned);
 
             // Resolve `.lnk` shortcut target once and cache it so pinned Desktop/Start Menu shortcuts
             // always match their real running `.exe` (no duplicate icon in the middle RunningApps zone!).
-            let resolved_lnk: Option<(String, Option<String>)> = if key.ends_with(".lnk") {
-                self.resolved_links
-                    .entry(key.clone())
-                    .or_insert_with(|| resolve_shortcut_target(&pinned.path))
-                    .clone()
-            } else {
-                None
-            };
+            let resolved_lnk = self.resolve_lnk_cached(&pinned.path);
 
             let mut matched = by_app.remove(&key).unwrap_or_default();
+
+            // Try exact AUMID match first (handles all Store / MSIX / WindowsApps seamlessly across updates!)
+            if matched.is_empty() {
+                if let Some(ref pa) = pinned_aumid {
+                    let found_keys: Vec<String> = by_app
+                        .iter()
+                        .filter(|(_, wins)| {
+                            wins.iter().any(|w| {
+                                w.aumid
+                                    .as_deref()
+                                    .map(|wa| wa.eq_ignore_ascii_case(pa))
+                                    .unwrap_or(false)
+                            })
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for fk in found_keys {
+                        if let Some(mut wins) = by_app.remove(&fk) {
+                            matched.append(&mut wins);
+                        }
+                    }
+                }
+            }
 
             // Try exact full-path match against resolved `.lnk` target
             if matched.is_empty() {
@@ -354,55 +454,7 @@ impl DockState {
             }
 
             if matched.is_empty() {
-                // Build prioritized candidate executable filenames:
-                // 1) Squirrel/Electron `--processStart <app.exe>` (from `.lnk` args or `pinned.args`)
-                // 2) Resolved `.lnk` target filename (non-updater first)
-                // 3) Known Windows launcher aliases (`ms-settings:`, `wt.exe`, etc.)
-                // 4) Pinned file's own filename (or `<stem>.exe` for `.lnk` files)
-                let mut candidate_stems: Vec<String> = Vec::new();
-
-                if let Some((_, Some(ref lnk_args))) = resolved_lnk {
-                    if let Some(ps_exe) = extract_process_start_exe(lnk_args) {
-                        candidate_stems.push(ps_exe);
-                    }
-                }
-                if let Some(ref cfg_args) = pinned.args {
-                    if let Some(ps_exe) = extract_process_start_exe(cfg_args) {
-                        if !candidate_stems.iter().any(|c| c == &ps_exe) {
-                            candidate_stems.push(ps_exe);
-                        }
-                    }
-                }
-                if let Some((ref target_exe, _)) = resolved_lnk {
-                    if let Some(target_fname) = Path::new(target_exe)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                    {
-                        if target_fname != "update.exe"
-                            && !candidate_stems.iter().any(|c| c == &target_fname)
-                        {
-                            candidate_stems.push(target_fname);
-                        }
-                    }
-                }
-                if key.starts_with("ms-settings:") {
-                    candidate_stems.push("systemsettings.exe".into());
-                }
-                if let Some(fname) = pinned_file_name {
-                    if fname == "wt.exe" {
-                        candidate_stems.push("windowsterminal.exe".into());
-                    }
-                    if let Some(lnk_stem) = fname.strip_suffix(".lnk") {
-                        let as_exe = format!("{}.exe", lnk_stem);
-                        if !candidate_stems.iter().any(|c| c == &as_exe) {
-                            candidate_stems.push(as_exe);
-                        }
-                    } else if fname != "update.exe" && !candidate_stems.iter().any(|c| c == &fname) {
-                        candidate_stems.push(fname);
-                    }
-                }
-
+                let candidate_stems = pinned_app_candidate_stems(pinned, resolved_lnk.as_ref());
                 for cand in &candidate_stems {
                     let found_keys: Vec<String> = by_app
                         .keys()
@@ -473,10 +525,12 @@ impl DockState {
                 for key in running_keys {
                     if let Some(wins) = by_app.remove(&key) {
                         if let Some(first) = wins.first() {
+                            let aumid = wins.iter().find_map(|w| w.aumid.clone());
                             slots.push(DockSlotItem::RunningApp {
                                 app_key: key,
                                 name: first.app_name.clone(),
                                 exe_path: first.exe_path.clone(),
+                                aumid,
                                 windows: wins,
                             });
                         }
@@ -637,5 +691,157 @@ pub fn resolve_dark_mode(mode: ThemeMode) -> bool {
         ThemeMode::Auto => is_windows_dark_mode(),
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
+    }
+}
+
+/// Extracts a normalized non-empty AUMID either from `pinned.aumid` or a `shell:AppsFolder\<AUMID>` path.
+pub fn aumid_from_pinned(pinned: &PinnedApp) -> Option<String> {
+    if let Some(ref id) = pinned.aumid {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let trimmed = pinned.path.trim().trim_matches('"');
+    const PREFIX: &str = "shell:appsfolder\\";
+    if trimmed.len() > PREFIX.len()
+        && trimmed.is_char_boundary(PREFIX.len())
+        && trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    {
+        let rest = trimmed[PREFIX.len()..].trim();
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+/// Builds prioritized lowercase executable filenames associated with a `PinnedApp`
+/// (handles Squirrel `--processStart`, `.lnk` targets, `ms-settings:`, and `wt.exe` <-> `windowsterminal.exe`).
+pub fn pinned_app_candidate_stems(
+    pinned: &PinnedApp,
+    resolved_lnk: Option<&(String, Option<String>)>,
+) -> Vec<String> {
+    let mut stems: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !stems.iter().any(|c| c.eq_ignore_ascii_case(&s)) {
+            stems.push(s.to_ascii_lowercase());
+        }
+    };
+
+    if let Some((_, Some(ref lnk_args))) = resolved_lnk {
+        if let Some(ps_exe) = extract_process_start_exe(lnk_args) {
+            push_unique(ps_exe);
+        }
+    }
+    if let Some(ref cfg_args) = pinned.args {
+        if let Some(ps_exe) = extract_process_start_exe(cfg_args) {
+            push_unique(ps_exe);
+        }
+    }
+    if let Some((ref target_exe, _)) = resolved_lnk {
+        if let Some(target_fname) = Path::new(target_exe)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        {
+            if target_fname != "update.exe" {
+                push_unique(target_fname);
+            }
+        }
+    }
+
+    let key = normalize_app_key(&pinned.path);
+    if key.starts_with("ms-settings:") {
+        push_unique("systemsettings.exe".into());
+    }
+    if let Some(fname) = Path::new(&pinned.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        if fname == "wt.exe" {
+            push_unique("windowsterminal.exe".into());
+        } else if fname == "windowsterminal.exe" {
+            push_unique("wt.exe".into());
+        }
+        if let Some(lnk_stem) = fname.strip_suffix(".lnk") {
+            push_unique(format!("{}.exe", lnk_stem));
+        } else if fname != "update.exe" && !key.starts_with("shell:appsfolder\\") {
+            push_unique(fname);
+        }
+    }
+
+    stems
+}
+
+/// Constructs a clean, durable `PinnedApp` from a live running application.
+/// Resolves Windows Settings -> `ms-settings:`, Windows Terminal -> stable `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`
+/// (when available), and preserves `aumid` so packaged WindowsApps/Store apps always relaunch cleanly even after updates.
+pub fn build_pinned_app_from_running(
+    name: &str,
+    exe_path: &str,
+    aumid: Option<String>,
+) -> PinnedApp {
+    let clean_aumid = aumid
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let trimmed_path = exe_path.trim().trim_matches('"');
+    let fname = Path::new(trimmed_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if fname == "systemsettings.exe" || trimmed_path.eq_ignore_ascii_case("ms-settings:") {
+        return PinnedApp {
+            name: "Settings".into(),
+            path: "ms-settings:".into(),
+            args: None,
+            aumid: clean_aumid,
+        };
+    }
+
+    if fname == "windowsterminal.exe" || fname == "wt.exe" {
+        let stable_path = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|local| Path::new(&local).join(r"Microsoft\WindowsApps\wt.exe"))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed_path.to_string());
+        let clean_name = if name.trim().is_empty() {
+            "Windows Terminal".into()
+        } else {
+            name.trim().to_string()
+        };
+        return PinnedApp {
+            name: clean_name,
+            path: stable_path,
+            args: None,
+            aumid: clean_aumid,
+        };
+    }
+
+    let final_path = if trimmed_path.is_empty() {
+        if let Some(ref id) = clean_aumid {
+            format!("shell:AppsFolder\\{}", id)
+        } else {
+            String::new()
+        }
+    } else {
+        trimmed_path.to_string()
+    };
+
+    let clean_name = if name.trim().is_empty() {
+        friendly_app_name(&final_path, "App")
+    } else {
+        name.trim().to_string()
+    };
+
+    PinnedApp {
+        name: clean_name,
+        path: final_path,
+        args: None,
+        aumid: clean_aumid,
     }
 }

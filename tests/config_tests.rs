@@ -1,6 +1,13 @@
 use macdock::config::persistence::{load_config_from, save_config_to};
 use macdock::config::{
-    AutoHideMode, DockConfig, DockPosition, MultiMonitorMode, SpotlightHotkey, ThemeMode,
+    AutoHideMode, DockConfig, DockPosition, MultiMonitorMode, PinnedApp, SpotlightHotkey,
+    ThemeMode,
+};
+use macdock::platform::window_tracker::TrackedWindow;
+use macdock::platform::RectI;
+use macdock::state::dock_state::{
+    aumid_from_pinned, build_pinned_app_from_running, pinned_app_candidate_stems, DockSlotItem,
+    DockState,
 };
 
 #[test]
@@ -59,4 +66,106 @@ fn config_roundtrip_and_clamping() {
     assert!((wild.magnification_scale - 1.0).abs() < 1e-4);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn pin_running_apps_dedup_and_windowsapps_aumid_matching() {
+    // 1. Settings normalization
+    let settings = build_pinned_app_from_running(
+        "Settings",
+        r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
+        Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into()),
+    );
+    assert_eq!(settings.path, "ms-settings:");
+    assert_eq!(
+        aumid_from_pinned(&settings).as_deref(),
+        Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel")
+    );
+
+    // 2. Shell AppsFolder AUMID extraction
+    let store_app = PinnedApp {
+        name: "Calculator".into(),
+        path: r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+        args: None,
+        aumid: None,
+    };
+    assert_eq!(
+        aumid_from_pinned(&store_app).as_deref(),
+        Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    );
+
+    // 3. wt.exe <-> WindowsTerminal.exe stem equivalence
+    let wt_pin = PinnedApp {
+        name: "Windows Terminal".into(),
+        path: r"C:\Users\Test\AppData\Local\Microsoft\WindowsApps\wt.exe".into(),
+        args: None,
+        aumid: None,
+    };
+    let stems = pinned_app_candidate_stems(&wt_pin, None);
+    assert!(stems.iter().any(|s| s == "windowsterminal.exe"));
+    assert!(stems.iter().any(|s| s == "wt.exe"));
+
+    // 4. DockState::pin_app deduplicates wt.exe vs WindowsApps\WindowsTerminal.exe & backfills AUMID
+    let mut cfg = DockConfig::default();
+    cfg.pinned_apps = vec![wt_pin];
+    let mut state = DockState::new(cfg);
+
+    let running_wt = PinnedApp {
+        name: "Terminal".into(),
+        path: r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.21.0.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe".into(),
+        args: None,
+        aumid: Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()),
+    };
+    assert_eq!(state.pin_app(running_wt, None), None);
+    assert_eq!(state.config.pinned_apps.len(), 1);
+    assert_eq!(
+        state.config.pinned_apps[0].aumid.as_deref(),
+        Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+    );
+
+    // 5. Pinning a new Store app succeeds once, deduplicates across version updates via AUMID,
+    //    and rebuild_slots matches its live running window to the pinned slot without duplicating it!
+    let calc_v1 = PinnedApp {
+        name: "Calculator".into(),
+        path: r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2401.0.0_x64__8wekyb3d8bbwe\CalculatorApp.exe".into(),
+        args: None,
+        aumid: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
+    };
+    assert_eq!(state.pin_app(calc_v1, None), Some(1));
+
+    let calc_v2 = PinnedApp {
+        name: "Calculator".into(),
+        path: r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.0.0_x64__8wekyb3d8bbwe\CalculatorApp.exe".into(),
+        args: None,
+        aumid: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
+    };
+    assert_eq!(state.pin_app(calc_v2.clone(), None), None);
+    assert_eq!(state.config.pinned_apps.len(), 2);
+
+    state.windows = vec![TrackedWindow {
+        hwnd: 0x1234,
+        pid: 999,
+        title: "Calculator".into(),
+        exe_path: calc_v2.path.clone(),
+        app_key: calc_v2.path.to_ascii_lowercase(),
+        app_name: "Calculator".into(),
+        aumid: calc_v2.aumid.clone(),
+        is_minimized: false,
+        is_foreground: true,
+        rect: RectI::new(100, 100, 500, 600),
+    }];
+    state.rebuild_slots();
+
+    let matched_pinned = state.slots.iter().any(|s| {
+        matches!(
+            s,
+            DockSlotItem::PinnedApp { app, windows, .. }
+            if app.name == "Calculator" && windows.len() == 1 && windows[0].hwnd == 0x1234
+        )
+    });
+    let leaked_running = state.slots.iter().any(|s| {
+        matches!(s, DockSlotItem::RunningApp { name, .. } if name == "Calculator")
+    });
+    assert!(matched_pinned, "Calculator should attach to its pinned slot via AUMID");
+    assert!(!leaked_running, "Calculator must not appear duplicated in RunningApp zone");
 }

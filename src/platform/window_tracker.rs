@@ -1,13 +1,15 @@
-use super::{from_wide_slice, RectI};
+use super::{from_wide_slice, to_wide, RectI};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use std::sync::OnceLock;
+use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_TRANSITIONS_FORCEDISABLED,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -32,6 +34,7 @@ pub struct TrackedWindow {
     pub exe_path: String,
     pub app_key: String, // normalized lowercase exe path (or UWP real exe)
     pub app_name: String,
+    pub aumid: Option<String>,
     pub is_minimized: bool,
     pub is_foreground: bool,
     pub rect: RectI,
@@ -53,8 +56,15 @@ pub fn friendly_app_name(exe_path: &str, fallback_title: &str) -> String {
         "firefox" => "Firefox".into(),
         "code" => "Visual Studio Code".into(),
         "wt" | "windowsterminal" => "Terminal".into(),
+        "powershell" => "Windows PowerShell".into(),
+        "pwsh" => "PowerShell".into(),
+        "cmd" => "Command Prompt".into(),
         "notepad" => "Notepad".into(),
         "taskmgr" => "Task Manager".into(),
+        "mspaint" => "Paint".into(),
+        "calculatorapp" | "calc" => "Calculator".into(),
+        "snippingtool" => "Snipping Tool".into(),
+        "photos" => "Photos".into(),
         "discord" => "Discord".into(),
         "spotify" => "Spotify".into(),
         "zalo" => "Zalo".into(),
@@ -96,6 +106,43 @@ pub fn query_process_exe_path(pid: u32) -> Option<String> {
         } else {
             None
         }
+    }
+}
+
+/// Queries the official Windows Package / Store Application User Model ID (AUMID) for a live process,
+/// e.g. `Microsoft.WindowsTerminal_8wekyb3d8bbwe!App`. Returns `None` for non-packaged Win32 apps.
+pub fn query_process_aumid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    type GetAumidFn = unsafe extern "system" fn(HANDLE, *mut u32, *mut u16) -> u32;
+    static FN_CELL: OnceLock<Option<GetAumidFn>> = OnceLock::new();
+    let get_aumid = (*FN_CELL.get_or_init(|| unsafe {
+        let k32_name = to_wide("kernel32.dll");
+        let k32 = GetModuleHandleW(PCWSTR(k32_name.as_ptr())).ok()?;
+        let proc = GetProcAddress(k32, PCSTR(b"GetApplicationUserModelId\0".as_ptr()))?;
+        Some(std::mem::transmute::<_, GetAumidFn>(proc))
+    }))?;
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut len: u32 = 0;
+        let first = get_aumid(handle, &mut len, std::ptr::null_mut());
+        // ERROR_INSUFFICIENT_BUFFER (122) means the process has an AUMID and `len` is the required UTF-16 buffer length
+        if first != 122 || len <= 1 || len > 1024 {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let rc = get_aumid(handle, &mut len, buf.as_mut_ptr());
+        let _ = CloseHandle(handle);
+        if rc == 0 {
+            let aumid = from_wide_slice(&buf).trim().to_string();
+            if !aumid.is_empty() {
+                return Some(aumid);
+            }
+        }
+        None
     }
 }
 
@@ -245,6 +292,7 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
         fg_hwnd: isize,
         out: Vec<TrackedWindow>,
         pid_exe_cache: HashMap<u32, String>,
+        pid_aumid_cache: HashMap<u32, Option<String>>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -281,6 +329,12 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
             return BOOL(1);
         }
 
+        let aumid = ctx
+            .pid_aumid_cache
+            .entry(pid)
+            .or_insert_with(|| query_process_aumid(pid))
+            .clone();
+
         let title = get_window_title(hwnd);
         let is_minimized = IsIconic(hwnd).as_bool();
         let rect = if is_minimized {
@@ -298,6 +352,7 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
             exe_path,
             app_key,
             app_name,
+            aumid,
             is_minimized,
             is_foreground: hwnd.0 as isize == ctx.fg_hwnd,
             rect,
@@ -310,6 +365,7 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
         fg_hwnd: fg.0 as isize,
         out: Vec::new(),
         pid_exe_cache: HashMap::new(),
+        pid_aumid_cache: HashMap::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));

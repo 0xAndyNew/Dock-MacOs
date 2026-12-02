@@ -13,7 +13,8 @@ pub mod zoom_animator;
 pub enum UiCommand {
     FocusWindow(isize),
     LaunchNewInstance { path: String, args: Option<String> },
-    KeepInDock { name: String, path: String },
+    LaunchApp { path: String, args: Option<String>, aumid: Option<String> },
+    KeepInDock { name: String, path: String, aumid: Option<String> },
     RemovePinnedApp(usize),
     RevealInExplorer(String),
     HideAppWindows(Vec<isize>),

@@ -7,7 +7,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP,
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -31,22 +31,23 @@ pub enum ExternalDragEvent {
 
 pub type DragEventQueue = Arc<Mutex<Vec<ExternalDragEvent>>>;
 
-/// Writes chosen effect masked against the source's allowed effects (critical for Windows Explorer!).
-fn write_effect(pdweffect: *mut DROPEFFECT, chosen: DROPEFFECT) {
+/// Chooses a single non-destructive OLE drop effect masked against the source's allowed effects.
+/// NEVER returns `DROPEFFECT_MOVE`, so Windows Explorer or any drag source will never delete
+/// the original file/executable after dropping onto the Dock.
+fn write_safe_effect(pdweffect: *mut DROPEFFECT, accept: bool) {
     if pdweffect.is_null() {
         return;
     }
     unsafe {
+        if !accept {
+            *pdweffect = DROPEFFECT_NONE;
+            return;
+        }
         let allowed = (*pdweffect).0;
-        let masked = allowed & chosen.0;
-        *pdweffect = if masked != 0 {
-            DROPEFFECT(masked)
+        *pdweffect = if (allowed & DROPEFFECT_LINK.0) != 0 {
+            DROPEFFECT_LINK
         } else if (allowed & DROPEFFECT_COPY.0) != 0 {
             DROPEFFECT_COPY
-        } else if (allowed & DROPEFFECT_LINK.0) != 0 {
-            DROPEFFECT_LINK
-        } else if (allowed & DROPEFFECT_MOVE.0) != 0 {
-            DROPEFFECT_MOVE
         } else {
             DROPEFFECT_NONE
         };
@@ -90,12 +91,9 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
                 screen_x: pt.x,
                 screen_y: pt.y,
             });
-            write_effect(
-                pdweffect,
-                DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 | DROPEFFECT_MOVE.0),
-            );
+            write_safe_effect(pdweffect, true);
         } else {
-            write_effect(pdweffect, DROPEFFECT_NONE);
+            write_safe_effect(pdweffect, false);
         }
         Ok(())
     }
@@ -116,12 +114,9 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
                 screen_x: pt.x,
                 screen_y: pt.y,
             });
-            write_effect(
-                pdweffect,
-                DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 | DROPEFFECT_MOVE.0),
-            );
+            write_safe_effect(pdweffect, true);
         } else {
-            write_effect(pdweffect, DROPEFFECT_NONE);
+            write_safe_effect(pdweffect, false);
         }
         Ok(())
     }
@@ -159,9 +154,9 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
                 screen_x: pt.x,
                 screen_y: pt.y,
             });
-            write_effect(pdweffect, DROPEFFECT_COPY);
+            write_safe_effect(pdweffect, true);
         } else {
-            write_effect(pdweffect, DROPEFFECT_NONE);
+            write_safe_effect(pdweffect, false);
         }
         Ok(())
     }

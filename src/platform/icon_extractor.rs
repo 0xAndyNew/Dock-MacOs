@@ -52,16 +52,38 @@ impl IconCache {
         macos_squircle: bool,
         dark_mode: bool,
     ) -> IconImage {
+        self.get_or_load_app(path, None, fallback_hwnd, macos_squircle, dark_mode)
+    }
+
+    /// Loads an app icon with full UWP/MSIX `shell:AppsFolder\<AUMID>` fallback so pinned
+    /// WindowsApps (Terminal, Calculator, Notepad, Photos, etc.) keep crisp icons even after closing or updating.
+    pub fn get_or_load_app(
+        &mut self,
+        path: &str,
+        aumid: Option<&str>,
+        fallback_hwnd: Option<isize>,
+        macos_squircle: bool,
+        dark_mode: bool,
+    ) -> IconImage {
         let lower = path.to_ascii_lowercase();
-        let key = format!(
-            "{}|sq:{}|dk:{}",
-            lower, macos_squircle as u8, dark_mode as u8
-        );
+        let aumid_norm = aumid
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let key = match &aumid_norm {
+            Some(id) => format!(
+                "{}|aumid:{}|sq:{}|dk:{}",
+                lower, id, macos_squircle as u8, dark_mode as u8
+            ),
+            None => format!(
+                "{}|sq:{}|dk:{}",
+                lower, macos_squircle as u8, dark_mode as u8
+            ),
+        };
         if let Some(img) = self.cache.get(&key) {
             return img.clone();
         }
 
-        let raw = extract_best_windows_icon(path, fallback_hwnd)
+        let raw = extract_best_app_icon(path, aumid, fallback_hwnd)
             .unwrap_or_else(|| generate_fallback_squircle_icon(path));
         let polished = trim_and_normalize_icon(&raw, 160);
 
@@ -251,6 +273,34 @@ fn extract_from_resource_file(path: &str, icon_index: i32) -> Option<IconImage> 
         }
     }
     None
+}
+
+fn extract_best_app_icon(
+    path: &str,
+    aumid: Option<&str>,
+    fallback_hwnd: Option<isize>,
+) -> Option<IconImage> {
+    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = path.to_ascii_lowercase();
+        let is_uri = lower.starts_with("ms-settings:") || lower.starts_with("shell:");
+        let exists_on_disk = !is_uri && Path::new(path).exists();
+        // If exe exists on disk, prefer its unplated PE resource first (matches running Dock icon);
+        // otherwise (ACL-protected WindowsApps or post-Store-update missing version path), use Shell AppsFolder AUMID!
+        if exists_on_disk
+            && (lower.ends_with(".exe") || lower.ends_with(".ico") || lower.ends_with(".dll"))
+        {
+            if let Some(img) = extract_from_resource_file(path, 0) {
+                return Some(img);
+            }
+        }
+        let apps_uri = format!("shell:AppsFolder\\{}", id);
+        if let Some(img) = extract_shell_parsing_icon(&apps_uri, 256) {
+            if !is_shell_boxed_tiny_icon(&img) {
+                return Some(img);
+            }
+        }
+    }
+    extract_best_windows_icon(path, fallback_hwnd)
 }
 
 fn extract_best_windows_icon(path: &str, fallback_hwnd: Option<isize>) -> Option<IconImage> {

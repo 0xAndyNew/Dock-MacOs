@@ -33,6 +33,17 @@ impl BounceAnimation {
         }
     }
 
+    /// Crisp single-hop confirmation when pinning an app to the Dock.
+    pub fn pin_confirm(base_icon_size: f32) -> Self {
+        Self {
+            elapsed: 0.0,
+            max_duration: 0.56,
+            amplitude: (base_icon_size * 0.32).clamp(12.0, 22.0),
+            stopping: true,
+            single_cycle: true,
+        }
+    }
+
     pub fn request_stop(&mut self) {
         self.stopping = true;
     }

@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE,
 };
 
-const APP_VERSION: &str = "0.10.3";
+const APP_VERSION: &str = "0.10.6";
 const EMBEDDED_MACDOCK_EXE: &[u8] = include_bytes!("../../target/release/macdock.exe");
 
 fn main() {
@@ -87,9 +87,10 @@ fn run_install() {
             "Bạn có muốn cài đặt MacDock v{} vào máy không?\n\n\
              Thư mục cài đặt:\n{}\n\n\
              Bao gồm:\n\
-             • macOS Sequoia Dock 120fps (phóng đại mượt, kéo thả, Poof, Stacks, Trash)\n\
-             • Icon macOS mới nhất (Finder, Folder xanh, Trash kính bạc, bo squircle)\n\
-             • Hiệu ứng Genie thu phóng cửa sổ bay vào/ra Dock & Menu Control Center ngay trên Dock\n\
+             • macOS Liquid Glass Dock 120–240Hz (phóng đại mượt, kéo thả an toàn, Poof, Stacks, Trash)\n\
+             • Tìm kiếm nhanh Spotlight (Alt + Space) quét ứng dụng, tệp tin toàn Windows & máy tính nhanh\n\
+             • Khay ứng dụng chạy nền (^ System Tray), huy hiệu đếm cửa sổ & ghim ứng dụng UWP/Store\n\
+             • Hiệu ứng Genie GPU 3px đa màn hình & Control Center tích hợp ngay trên Dock\n\
              • Phím tắt khẩn cấp Ctrl + Shift + Alt + T bật/tắt lại Taskbar Windows",
             APP_VERSION,
             dir.display()

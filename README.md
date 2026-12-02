@@ -13,7 +13,7 @@
 
 Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github.com/0xAndyNew/Doc-MacOs/releases/latest)**:
 
-1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.3`).
+1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.6`).
 2. Nhấn đúp để cài đặt (tự cài vào `%LOCALAPPDATA%\Programs\MacDock`, tạo shortcut Desktop / Start Menu, tùy chọn tự khởi động cùng Windows và hỗ trợ gỡ cài đặt chuẩn trong *Settings → Apps*).
 3. Không cần cài thêm Visual C++ Redistributable hay runtime ngoài.
 
@@ -38,13 +38,15 @@ Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github
 - **Tự động ẩn hoàn toàn Taskbar Windows 11** (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd` trên đa màn hình) và **khôi phục nguyên trạng 100%** khi thoát, crash hoặc nhấn phím tắt khẩn cấp.
 - **Nút Windows Start** tích hợp ngay góc trái thanh Dock (click trái mở Start Menu, chuột phải mở menu nhanh Settings, Task Manager, Terminal, Explorer, Lock, Sleep, Restart, Shut Down).
 - **Icon Windows sắc nét nguyên bản** (tự động trích xuất độ phân giải cao 256px, căn chỉnh viền gọn gàng).
-- **Control Center tích hợp ngay trên Dock**: gom gọn đồng hồ, ngày tháng, tên ứng dụng đang mở, **System Tray** (UniKey, Zalo, Discord...), thanh chỉnh kích thước Dock, độ phóng đại, chế độ Ghim / Tự ẩn, âm lượng hệ thống và Wi-Fi — không chiếm thanh menu ngang phía trên.
+- **Control Center & Khay hệ thống (`^ System Tray`) tích hợp ngay trên Dock**: gom gọn đồng hồ, ngày tháng, tên ứng dụng đang mở, khay ứng dụng chạy nền (`^` cho NVIDIA, Zalo, UniKey, EVKey, Discord... kèm nút đóng/Force Quit nhanh), thanh chỉnh kích thước Dock, độ phóng đại, chế độ Ghim / Tự ẩn, âm lượng hệ thống và Wi-Fi.
+- **Spotlight Search (`Alt + Space`, tùy chỉnh phím tắt)**: tìm kiếm siêu nhanh không phân biệt dấu tiếng Việt cho ứng dụng, cửa sổ đang mở, tệp/thư mục toàn Windows, phép tính nhanh và tìm Google; có tùy chọn bật/tắt icon kính lúp ngay trên Dock.
+- **Huy hiệu đếm cửa sổ & ghim ứng dụng UWP/Microsoft Store**: tự động nhận diện AUMID (`shell:AppsFolder\...`) để ghim/mở các ứng dụng Store (Terminal, Calculator, Settings, Photos...) bền vững kể cả sau khi cập nhật.
 
 ### 4. Tương tác & Quản lý ứng dụng chuẩn macOS
-- **Sắp xếp / Thêm / Gỡ trực tiếp**:
-  - Kéo ngang icon trên Dock để đổi vị trí; kéo ứng dụng đang chạy sang khu vực ghim để ghim nhanh.
+- **Sắp xếp / Thêm / Gỡ trực tiếp & An toàn**:
+  - Kéo ngang icon trên Dock để đổi vị trí; kéo ứng dụng đang chạy sang khu vực ghim để ghim nhanh (có hiệu ứng nảy xác nhận).
   - Kéo icon ra khỏi thanh Dock để gỡ ghim (`Remove`).
-  - Kéo thả file `.exe` / `.lnk` / thư mục từ Explorer hoặc Desktop vào Dock để ghim; thả file lên icon app để mở bằng app đó; thả lên **Trash** để xóa vào Recycle Bin.
+  - Kéo thả file `.exe` / `.lnk` / thư mục từ Explorer hoặc Desktop vào Dock để ghim an toàn (luôn dùng `DROPEFFECT_LINK/COPY`, không bao giờ di chuyển/xóa file gốc); thả file lên icon app để mở bằng app đó; thả chính xác lên icon **Trash** sẽ luôn hiện hộp thoại xác nhận Recycle Bin và chặn các thư mục gốc hệ thống.
   - Chuột phải chọn **`+ Add App to Dock...`** để thêm ứng dụng qua hộp thoại chuẩn Windows.
   - Kéo vạch ngăn cách dọc lên/xuống để thay đổi kích thước icon trực tiếp.
 - **Tự ẩn thông minh (Intelligent Auto-Hide)** & **Đa màn hình (Follow Mouse)**:

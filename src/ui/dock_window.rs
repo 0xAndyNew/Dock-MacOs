@@ -26,13 +26,14 @@ use crate::platform::window_tracker::{
     show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
-    copy_text_to_clipboard, open_file_with_app, open_start_menu_reliable, resolve_shortcut_target,
-    reveal_in_explorer, shell_open, to_wide, RectI,
+    copy_text_to_clipboard, launch_app, open_file_with_app, open_start_menu_reliable,
+    resolve_shortcut_target, reveal_in_explorer, shell_open, to_wide, RectI,
 };
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
 use crate::render::GpuContext;
 use crate::state::dock_state::{
-    DockSlotItem, DockState, ExternalDragState, InternalDragState, ResizeDividerDrag,
+    build_pinned_app_from_running, DockSlotItem, DockState, ExternalDragState, InternalDragState,
+    ResizeDividerDrag,
 };
 use crate::ui::context_menu::{ContextMenuEntry, ContextMenuItem, ContextMenuPopup};
 use crate::ui::control_center::ControlCenterPopup;
@@ -580,10 +581,13 @@ impl DockApp {
                         squircle as u8,
                         dark as u8
                     );
-                    let icon = self
-                        .state
-                        .icon_cache
-                        .get_or_load_path(&app.path, fb, squircle, dark);
+                    let icon = self.state.icon_cache.get_or_load_app(
+                        &app.path,
+                        app.aumid.as_deref(),
+                        fb,
+                        squircle,
+                        dark,
+                    );
                     specs.push(SlotVisualSpec {
                         key,
                         kind: SlotKind::Icon,
@@ -593,7 +597,7 @@ impl DockApp {
                         icon: Some(icon),
                     });
                 }
-                DockSlotItem::RunningApp { name, exe_path, windows, .. } => {
+                DockSlotItem::RunningApp { name, exe_path, aumid, windows, .. } => {
                     let fb = windows.first().map(|w| w.hwnd);
                     let key = format!(
                         "app:{}|sq:{}|dk:{}",
@@ -601,10 +605,13 @@ impl DockApp {
                         squircle as u8,
                         dark as u8
                     );
-                    let icon = self
-                        .state
-                        .icon_cache
-                        .get_or_load_path(exe_path, fb, squircle, dark);
+                    let icon = self.state.icon_cache.get_or_load_app(
+                        exe_path,
+                        aumid.as_deref(),
+                        fb,
+                        squircle,
+                        dark,
+                    );
                     specs.push(SlotVisualSpec {
                         key,
                         kind: SlotKind::Icon,
@@ -891,27 +898,15 @@ impl DockApp {
                             let insert_at = target_pinned
                                 .unwrap_or(self.state.config.pinned_apps.len())
                                 .min(self.state.config.pinned_apps.len());
-                            let key = normalize_app_key(&drag.exe_path);
-                            if !self
-                                .state
-                                .config
-                                .pinned_apps
-                                .iter()
-                                .any(|a| normalize_app_key(&a.path) == key)
-                            {
-                                self.state.config.pinned_apps.insert(
-                                    insert_at,
-                                    PinnedApp {
-                                        name: drag.label.clone(),
-                                        path: drag.exe_path.clone(),
-                                        args: None,
-                                        aumid: None,
-                                    },
-                                );
-                                drag.pinned_app_index = Some(insert_at);
-                                self.state.rebuild_slots();
+                            let candidate = build_pinned_app_from_running(
+                                &drag.label,
+                                &drag.exe_path,
+                                drag.aumid.clone(),
+                            );
+                            if let Some(new_idx) = self.state.pin_app(candidate, Some(insert_at)) {
+                                drag.pinned_app_index = Some(new_idx);
                                 if let Some(sidx) = self.state.slots.iter().position(|it| {
-                                    matches!(it, DockSlotItem::PinnedApp { pinned_index, .. } if *pinned_index == insert_at)
+                                    matches!(it, DockSlotItem::PinnedApp { pinned_index, .. } if *pinned_index == new_idx)
                                 }) {
                                     drag.slot_index = sidx;
                                 }
@@ -1410,6 +1405,7 @@ impl DockApp {
                     slot_index: hidx,
                     label: app.name,
                     exe_path: app.path,
+                    aumid: app.aumid,
                     icon_key,
                     start_screen_x: pt.x,
                     start_screen_y: pt.y,
@@ -1419,7 +1415,7 @@ impl DockApp {
                     will_remove: false,
                 });
             }
-            Some(DockSlotItem::RunningApp { name, exe_path, .. }) => {
+            Some(DockSlotItem::RunningApp { name, exe_path, aumid, .. }) => {
                 let icon_key = format!(
                     "app:{}|sq:{}|dk:{}",
                     exe_path.to_ascii_lowercase(),
@@ -1431,6 +1427,7 @@ impl DockApp {
                     slot_index: hidx,
                     label: name,
                     exe_path,
+                    aumid,
                     icon_key,
                     start_screen_x: pt.x,
                     start_screen_y: pt.y,
@@ -1460,7 +1457,7 @@ impl DockApp {
                 if windows.is_empty() {
                     self.state.start_launch_bounce(&app_key);
                     self.set_high_fps(true);
-                    shell_open(&app.path, app.args.as_deref());
+                    launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
                 } else {
                     self.activate_or_toggle_app_windows(hidx, &windows);
                 }
@@ -1557,11 +1554,11 @@ impl DockApp {
         match self.state.slots.get(hidx).cloned() {
             Some(DockSlotItem::PinnedApp { app, app_key, .. }) => {
                 self.state.start_launch_bounce(&app_key);
-                shell_open(&app.path, app.args.as_deref());
+                launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
             }
-            Some(DockSlotItem::RunningApp { exe_path, app_key, .. }) => {
+            Some(DockSlotItem::RunningApp { exe_path, aumid, app_key, .. }) => {
                 self.state.start_launch_bounce(&app_key);
-                shell_open(&exe_path, None);
+                launch_app(&exe_path, None, aumid.as_deref());
             }
             _ => {}
         }
@@ -1705,34 +1702,59 @@ impl DockApp {
                         &app.name,
                         &app.path,
                         app.args.clone(),
+                        app.aumid.clone(),
                         Some(pinned_index),
                         &windows,
                     )
                 }
-                Some(DockSlotItem::RunningApp { name, exe_path, windows, .. }) => {
-                    build_app_context_menu(&name, &exe_path, None, None, &windows)
+                Some(DockSlotItem::RunningApp { name, exe_path, aumid, windows, .. }) => {
+                    build_app_context_menu(&name, &exe_path, None, aumid, None, &windows)
                 }
-                Some(DockSlotItem::MinimizedWindow { window }) => vec![
-                    ContextMenuEntry::Header(window.app_name),
-                    ContextMenuEntry::Item(ContextMenuItem {
-                        label: "Restore Window".into(),
-                        alt_label: None,
-                        command: UiCommand::RestoreMinimized(window.hwnd),
-                        alt_command: None,
-                        checked: false,
-                        destructive: false,
-                        alt_destructive: false,
-                    }),
-                    ContextMenuEntry::Item(ContextMenuItem {
-                        label: "Close Window".into(),
+                Some(DockSlotItem::MinimizedWindow { window }) => {
+                    let pin_candidate = build_pinned_app_from_running(
+                        &window.app_name,
+                        &window.exe_path,
+                        window.aumid.clone(),
+                    );
+                    let already_pinned = self.state.find_matching_pinned_index(&pin_candidate).is_some();
+                    let mut rows = vec![
+                        ContextMenuEntry::Header(window.app_name.clone()),
+                        ContextMenuEntry::Item(ContextMenuItem {
+                            label: "Khôi phục cửa sổ".into(),
+                            alt_label: None,
+                            command: UiCommand::RestoreMinimized(window.hwnd),
+                            alt_command: None,
+                            checked: false,
+                            destructive: false,
+                            alt_destructive: false,
+                        }),
+                    ];
+                    if !already_pinned {
+                        rows.push(ContextMenuEntry::Item(ContextMenuItem {
+                            label: "Ghim vào Dock".into(),
+                            alt_label: None,
+                            command: UiCommand::KeepInDock {
+                                name: window.app_name,
+                                path: window.exe_path,
+                                aumid: window.aumid,
+                            },
+                            alt_command: None,
+                            checked: false,
+                            destructive: false,
+                            alt_destructive: false,
+                        }));
+                    }
+                    rows.push(ContextMenuEntry::Item(ContextMenuItem {
+                        label: "Đóng cửa sổ".into(),
                         alt_label: None,
                         command: UiCommand::CloseWindow(window.hwnd),
                         alt_command: None,
                         checked: false,
                         destructive: true,
                         alt_destructive: true,
-                    }),
-                ],
+                    }));
+                    rows
+                }
                 Some(DockSlotItem::FolderStack { folder_index, folder }) => vec![
                     ContextMenuEntry::Header(folder.name),
                     ContextMenuEntry::Item(ContextMenuItem {
@@ -2052,8 +2074,28 @@ impl DockApp {
         let mut drop_on_slot = None;
         let mut insert_gap_pinned_idx = None;
 
+        // Hit-test directly against live slot bounding rectangles at the exact (lx, ly) drop point
+        // instead of reading a stale previous-frame `layout.hovered_index`!
+        let exact_hit_slot = if let (Some(pill), Some(layout)) = (self.last_pill_dips, &self.state.layout) {
+            let pos = self.state.config.position;
+            layout
+                .slots
+                .iter()
+                .enumerate()
+                .find(|(_, slot)| {
+                    if slot.kind != SlotKind::Icon {
+                        return false;
+                    }
+                    let r = compute_slot_rect(pill, *slot, pos);
+                    lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
+                })
+                .map(|(idx, _)| idx)
+        } else {
+            None
+        };
+
         if let Some(layout) = &self.state.layout {
-            if let Some(idx) = layout.hovered_index {
+            if let Some(idx) = exact_hit_slot {
                 match self.state.slots.get(idx) {
                     Some(DockSlotItem::Trash { .. }) => drop_on_slot = Some(idx),
                     Some(DockSlotItem::PinnedApp { .. }) | Some(DockSlotItem::RunningApp { .. })
@@ -2102,7 +2144,7 @@ impl DockApp {
         if let Some(slot_idx) = drag.drop_on_slot {
             match self.state.slots.get(slot_idx).cloned() {
                 Some(DockSlotItem::Trash { .. }) => {
-                    if move_paths_to_trash(&paths) {
+                    if move_paths_to_trash(self.input_hwnd, &paths) {
                         self.state.poll_background_status();
                     }
                     return;
@@ -2156,23 +2198,13 @@ impl DockApp {
                 // Resolve plain `.lnk` shortcuts directly to their target `.exe` so they match
                 // running windows reliably (keeping `.lnk` for Squirrel `Update.exe` or custom args).
                 let (pin_name, pin_path) = resolve_pin_candidate(p);
-                let key = normalize_app_key(&pin_path);
-                if !self
-                    .state
-                    .config
-                    .pinned_apps
-                    .iter()
-                    .any(|a| normalize_app_key(&a.path) == key)
-                {
-                    self.state.config.pinned_apps.insert(
-                        insert_at,
-                        PinnedApp {
-                            name: pin_name,
-                            path: pin_path,
-                            args: None,
-                            aumid: None,
-                        },
-                    );
+                let candidate = PinnedApp {
+                    name: pin_name,
+                    path: pin_path,
+                    args: None,
+                    aumid: None,
+                };
+                if self.state.pin_app(candidate, Some(insert_at)).is_some() {
                     insert_at += 1;
                     changed = true;
                 }
@@ -2201,22 +2233,16 @@ impl DockApp {
                     self.state.start_launch_bounce(&key);
                     shell_open(&path, args.as_deref());
                 }
-                UiCommand::KeepInDock { name, path } => {
+                UiCommand::LaunchApp { path, args, aumid } => {
                     let key = normalize_app_key(&path);
-                    if !self
-                        .state
-                        .config
-                        .pinned_apps
-                        .iter()
-                        .any(|a| normalize_app_key(&a.path) == key)
-                    {
-                        self.state.config.pinned_apps.push(PinnedApp {
-                            name,
-                            path,
-                            args: None,
-                            aumid: None,
-                        });
-                        self.state.rebuild_slots();
+                    self.state.start_launch_bounce(&key);
+                    launch_app(&path, args.as_deref(), aumid.as_deref());
+                }
+                UiCommand::KeepInDock { name, path, aumid } => {
+                    let candidate = build_pinned_app_from_running(&name, &path, aumid);
+                    let bounce_key = normalize_app_key(&candidate.path);
+                    if self.state.pin_app(candidate, None).is_some() {
+                        self.state.start_pin_bounce(&bounce_key);
                         save_needed = true;
                     }
                 }
@@ -2230,21 +2256,15 @@ impl DockApp {
                 UiCommand::AddAppFromDialog => {
                     if let Some(p) = pick_app_to_pin(self.input_hwnd) {
                         let (pin_name, pin_path) = resolve_pin_candidate(p);
-                        let key = normalize_app_key(&pin_path);
-                        if !self
-                            .state
-                            .config
-                            .pinned_apps
-                            .iter()
-                            .any(|a| normalize_app_key(&a.path) == key)
-                        {
-                            self.state.config.pinned_apps.push(PinnedApp {
-                                name: pin_name,
-                                path: pin_path,
-                                args: None,
-                                aumid: None,
-                            });
-                            self.state.rebuild_slots();
+                        let bounce_key = normalize_app_key(&pin_path);
+                        let candidate = PinnedApp {
+                            name: pin_name,
+                            path: pin_path,
+                            args: None,
+                            aumid: None,
+                        };
+                        if self.state.pin_app(candidate, None).is_some() {
+                            self.state.start_pin_bounce(&bounce_key);
                             save_needed = true;
                         }
                     }
@@ -2877,6 +2897,7 @@ fn build_app_context_menu(
     app_name: &str,
     exe_path: &str,
     args: Option<String>,
+    aumid: Option<String>,
     pinned_index: Option<usize>,
     windows: &[crate::platform::window_tracker::TrackedWindow],
 ) -> Vec<ContextMenuEntry> {
@@ -2928,14 +2949,15 @@ fn build_app_context_menu(
 
     rows.push(ContextMenuEntry::Item(ContextMenuItem {
         label: if windows.is_empty() {
-            "Open".into()
+            "Mở ứng dụng".into()
         } else {
-            "New Window".into()
+            "Mở cửa sổ mới".into()
         },
         alt_label: None,
-        command: UiCommand::LaunchNewInstance {
+        command: UiCommand::LaunchApp {
             path: exe_path.to_string(),
             args,
+            aumid: aumid.clone(),
         },
         alt_command: None,
         checked: false,
@@ -2945,7 +2967,7 @@ fn build_app_context_menu(
 
     if let Some(idx) = pinned_index {
         rows.push(ContextMenuEntry::Item(ContextMenuItem {
-            label: "Remove from Dock".into(),
+            label: "Bỏ ghim khỏi Dock".into(),
             alt_label: None,
             command: UiCommand::RemovePinnedApp(idx),
             alt_command: None,
@@ -2955,11 +2977,12 @@ fn build_app_context_menu(
         }));
     } else {
         rows.push(ContextMenuEntry::Item(ContextMenuItem {
-            label: "Keep in Dock".into(),
+            label: "Ghim vào Dock".into(),
             alt_label: None,
             command: UiCommand::KeepInDock {
                 name: app_name.to_string(),
                 path: exe_path.to_string(),
+                aumid,
             },
             alt_command: None,
             checked: false,
@@ -2968,9 +2991,13 @@ fn build_app_context_menu(
         }));
     }
 
-    if !exe_path.starts_with("ms-settings:") {
+    let lower_path = exe_path.to_ascii_lowercase();
+    if !lower_path.starts_with("ms-settings:")
+        && !lower_path.starts_with("shell:")
+        && Path::new(exe_path).exists()
+    {
         rows.push(ContextMenuEntry::Item(ContextMenuItem {
-            label: "Show in Explorer".into(),
+            label: "Mở vị trí tệp".into(),
             alt_label: None,
             command: UiCommand::RevealInExplorer(exe_path.to_string()),
             alt_command: None,
@@ -2985,8 +3012,8 @@ fn build_app_context_menu(
         let pids: Vec<u32> = windows.iter().map(|w| w.pid).collect();
         rows.push(ContextMenuEntry::Separator);
         rows.push(ContextMenuEntry::Item(ContextMenuItem {
-            label: "Hide".into(),
-            alt_label: Some("Show All Windows".into()),
+            label: "Ẩn cửa sổ".into(),
+            alt_label: Some("Hiện tất cả cửa sổ".into()),
             command: UiCommand::HideAppWindows(hwnds.clone()),
             alt_command: Some(UiCommand::ShowAppWindows(hwnds.clone())),
             checked: false,
@@ -2994,8 +3021,8 @@ fn build_app_context_menu(
             alt_destructive: false,
         }));
         rows.push(ContextMenuEntry::Item(ContextMenuItem {
-            label: "Quit".into(),
-            alt_label: Some("Force Quit".into()),
+            label: "Đóng ứng dụng".into(),
+            alt_label: Some("Buộc thoát (Force Quit)".into()),
             command: UiCommand::QuitAppWindows(hwnds),
             alt_command: Some(UiCommand::ForceQuitPids(pids)),
             checked: false,

@@ -150,8 +150,24 @@ pub fn is_windows_dark_mode() -> bool {
     true
 }
 
-/// Launches an application, folder, URI (`ms-settings:`, `shell:RecycleBinFolder`), or document.
+/// Launches an application, folder, URI (`ms-settings:`, `shell:RecycleBinFolder`, `shell:AppsFolder\<AUMID>`), or document.
 pub fn shell_open(target: &str, args: Option<&str>) {
+    if target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+        let verb = to_wide("open");
+        let file = to_wide("explorer.exe");
+        let params = to_wide(target);
+        unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
     let verb = to_wide("open");
     let file = to_wide(target);
     let params = args.map(to_wide);
@@ -165,6 +181,25 @@ pub fn shell_open(target: &str, args: Option<&str>) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// Launches a classic Win32 or packaged WindowsApps/UWP application reliably.
+/// When `aumid` is known and `path` points inside the ACL-protected `Program Files\WindowsApps`
+/// directory (or no longer exists after a Microsoft Store auto-update), launches via `shell:AppsFolder\<AUMID>`.
+pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
+    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = path.to_ascii_lowercase();
+        let is_protected_windowsapps = lower.contains("\\program files\\windowsapps\\");
+        let is_apps_folder = lower.starts_with("shell:appsfolder\\");
+        let is_uri = lower.starts_with("ms-settings:") || lower.starts_with("shell:");
+        let missing_on_disk = !is_uri && !std::path::Path::new(path).exists();
+        if is_protected_windowsapps || is_apps_folder || missing_on_disk {
+            let apps_uri = format!("shell:AppsFolder\\{}", id);
+            shell_open(&apps_uri, None);
+            return;
+        }
+    }
+    shell_open(path, args);
 }
 
 /// Opens a file with a specific application executable (macOS drag-file-onto-Dock-icon behavior).
