@@ -19,3 +19,177 @@ fn protected_system_paths_are_blocked_from_trash() {
     ));
     assert!(!is_protected_system_path(r"D:\Projects\temp_file.zip"));
 }
+
+#[test]
+fn tray_uia_filter_excludes_taskbar_pinned_buttons_and_keeps_real_tray_icons() {
+    use macdock::platform::tray_bridge::is_non_tray_uia_button;
+
+    // Taskbar pinned/running app buttons from Shell_TrayWnd MUST be filtered out!
+    assert!(is_non_tray_uia_button(
+        "KeePass 2 pinned",
+        "Appid: KeePass",
+        "Taskbar.TaskListButtonAutomationPeer",
+        false
+    ));
+    assert!(is_non_tray_uia_button(
+        "Google Chrome - 1 running window",
+        "Appid: Chrome",
+        "Taskbar.TaskListButtonAutomationPeer",
+        false
+    ));
+    assert!(is_non_tray_uia_button("Widgets", "WidgetsButton", "Button", false));
+    assert!(is_non_tray_uia_button(
+        "System Tray Chevron",
+        "SystemTrayIcon",
+        "SystemTray.NormalButton",
+        false
+    ));
+
+    // Genuine Windows 11 System Tray notification icons MUST be accepted!
+    assert!(!is_non_tray_uia_button(
+        "EVKey 5.0.1",
+        "NotifyItemIcon",
+        "SystemTray.NormalButton",
+        false
+    ));
+    assert!(!is_non_tray_uia_button(
+        "KeePass 2",
+        "NotifyItemIcon",
+        "SystemTray.NormalButton",
+        true
+    ));
+}
+
+#[test]
+fn tray_restore_window_scorer_picks_real_hidden_main_windows_not_ime_helpers() {
+    use macdock::platform::tray_bridge::score_tray_restore_window;
+    use macdock::platform::RectI;
+
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+
+    // Hidden IME / GDI+ / 0x0 helper windows MUST be rejected!
+    assert!(score_tray_restore_window(
+        "Default IME",
+        "IME",
+        0,
+        0,
+        false,
+        false,
+        RectI::new(0, 0, 0, 0)
+    )
+    .is_none());
+    assert!(score_tray_restore_window(
+        "GDI+ Window (KeePass.exe)",
+        "GDI+ Hook Window Class",
+        WS_CAPTION,
+        0,
+        false,
+        false,
+        RectI::new(0, 0, 800, 600)
+    )
+    .is_none());
+
+    // Hidden tray-minimized main window (e.g. KeePass 2 / EVKey / IDM / Zalo) MUST score high!
+    let hidden_main = score_tray_restore_window(
+        "Database.kdbx - KeePass",
+        "WindowsForms10.Window.8.app.0.141b42a_r8_ad1",
+        WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        0,
+        false,
+        false,
+        RectI::new(120, 80, 960, 720),
+    );
+    assert!(hidden_main.is_some());
+
+    // Visible main window should outscore a hidden window of the same app
+    let visible_main = score_tray_restore_window(
+        "Database.kdbx - KeePass",
+        "WindowsForms10.Window.8.app.0.141b42a_r8_ad1",
+        WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        0,
+        false,
+        true,
+        RectI::new(120, 80, 960, 720),
+    );
+    assert!(visible_main > hidden_main);
+}
+
+#[test]
+fn control_panel_detection_and_windowsapps_aumid_inference() {
+    use macdock::platform::infer_windowsapps_aumid_from_path;
+    use macdock::platform::window_tracker::{friendly_app_name, is_control_panel_window};
+
+    // Control Panel hosted inside explorer.exe must be separated from regular File Explorer
+    assert!(is_control_panel_window(
+        r"C:\Windows\explorer.exe",
+        "CabinetWClass",
+        Some("Microsoft.Windows.ControlPanel"),
+        "All Control Panel Items",
+    ));
+    assert!(is_control_panel_window(
+        r"C:\Windows\explorer.exe",
+        "CabinetWClass",
+        None,
+        "Bảng điều khiển",
+    ));
+    assert!(!is_control_panel_window(
+        r"C:\Windows\explorer.exe",
+        "CabinetWClass",
+        Some("Microsoft.Windows.Explorer"),
+        "Downloads",
+    ));
+
+    // Friendly names for Control Panel / MMC / rundll32 applets
+    assert_eq!(friendly_app_name(r"C:\Windows\System32\control.exe", ""), "Control Panel");
+    assert_eq!(
+        friendly_app_name(r"C:\Windows\System32\mmc.exe", "Device Manager"),
+        "Device Manager"
+    );
+    assert_eq!(
+        friendly_app_name(r"C:\Windows\System32\rundll32.exe", "Sound"),
+        "Sound"
+    );
+
+    // WindowsApps AUMID inference for wt.exe and versioned Store packages
+    assert_eq!(
+        infer_windowsapps_aumid_from_path(r"C:\Users\Demo\AppData\Local\Microsoft\WindowsApps\wt.exe")
+            .as_deref(),
+        Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+    );
+    assert_eq!(
+        infer_windowsapps_aumid_from_path(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe\CalculatorApp.exe"
+        )
+        .as_deref(),
+        Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    );
+}
+
+#[test]
+fn instant_startup_xml_and_reboot_taskbar_preservation_policy() {
+    use macdock::platform::system_info::build_startup_task_xml;
+    use macdock::platform::taskbar::should_preserve_taskbar_during_session_end;
+    use std::path::Path;
+
+    // Taskbar stays auto-hidden across Windows reboot ONLY when BOTH hide_windows_taskbar AND launch_at_startup are on
+    assert!(should_preserve_taskbar_during_session_end(true, true));
+    assert!(!should_preserve_taskbar_during_session_end(true, false));
+    assert!(!should_preserve_taskbar_during_session_end(false, true));
+    assert!(!should_preserve_taskbar_during_session_end(false, false));
+
+    // Task Scheduler XML uses zero-delay LogonTrigger, battery-safe flags, AboveNormal priority & XML escaping
+    let xml = build_startup_task_xml(
+        Path::new(r"C:\Users\Xuân & Hiếu\AppData\Local\Programs\MacDock\MacDock.exe"),
+        r"DESKTOP\Xuân & Hiếu",
+    );
+    assert!(xml.contains("<LogonTrigger>"));
+    assert!(!xml.contains("<Delay>"));
+    assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(xml.contains("<Priority>4</Priority>"));
+    assert!(xml.contains("Xuân &amp; Hiếu"));
+    assert!(xml.contains("MacDock.exe&quot;</Command>"));
+}

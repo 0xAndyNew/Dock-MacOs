@@ -1,7 +1,10 @@
 use crate::platform::icon_extractor::{
-    extract_icon_for_path, generate_fallback_squircle_icon, IconImage,
+    extract_icon_for_app, generate_fallback_squircle_icon, IconImage,
 };
-use crate::platform::tray_bridge::{list_tray_icons, open_native_tray_overflow, TrayAppItem};
+use crate::platform::tray_bridge::{
+    find_best_app_window_for_item, list_tray_icons, open_native_tray_overflow, TrayAppItem,
+};
+use crate::platform::window_tracker::query_process_aumid;
 use crate::platform::{to_wide, RectI};
 use crate::render::glass::{apply_acrylic_blur, macos_glass_tint};
 use crate::render::{rgba, CompositionSurface, GpuContext};
@@ -12,11 +15,12 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,17 +36,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 struct TrayPopupEntry {
     item: TrayAppItem,
     icon: IconImage,
+    is_fallback: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrayHit {
     App(usize),
-    CloseApp(usize),
     NativeOverflow,
 }
 
 /// Floating macOS-style System Tray overflow grid popup (shows all hidden & visible background tray apps
-/// like NVIDIA, Antigravity, Garena, EVKey, IDM, FxSound, OneDrive, UniKey, Telegram right above the Dock!).
+/// like NVIDIA, Antigravity, Garena, EVKey, IDM, FxSound, OneDrive, UniKey, KeePass, Telegram right above the Dock!).
 pub struct TrayPopup {
     hwnd: HWND,
     owner_hwnd: HWND,
@@ -50,6 +54,8 @@ pub struct TrayPopup {
     surface: Option<CompositionSurface>,
     title_fmt: IDWriteTextFormat,
     pill_fmt: IDWriteTextFormat,
+    label_fmt: IDWriteTextFormat,
+    mono_fmt: IDWriteTextFormat,
     empty_fmt: IDWriteTextFormat,
     cmd_queue: Arc<Mutex<Vec<UiCommand>>>,
 
@@ -71,12 +77,18 @@ impl TrayPopup {
     ) -> windows::core::Result<Box<Self>> {
         let title_fmt = gpu.create_text_format("Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?;
         let pill_fmt = gpu.create_text_format("Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 10.5)?;
+        let label_fmt = gpu.create_text_format("Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 10.0)?;
+        let mono_fmt = gpu.create_text_format("Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 13.0)?;
         let empty_fmt = gpu.create_text_format("Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 12.0)?;
         unsafe {
             let _ = title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = pill_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = pill_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = label_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = label_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = mono_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = mono_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = empty_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = empty_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
@@ -114,6 +126,8 @@ impl TrayPopup {
                 surface: None,
                 title_fmt,
                 pill_fmt,
+                label_fmt,
+                mono_fmt,
                 empty_fmt,
                 cmd_queue,
                 entries: Vec::new(),
@@ -121,8 +135,8 @@ impl TrayPopup {
                 hovered: None,
                 dark: true,
                 dpi_scale: 1.0,
-                w_dips: 292.0,
-                h_dips: 150.0,
+                w_dips: 332.0,
+                h_dips: 170.0,
                 visible: false,
             });
             let ptr = &mut *popup as *mut TrayPopup as isize;
@@ -150,30 +164,54 @@ impl TrayPopup {
         let raw_items = list_tray_icons();
         self.entries = raw_items
             .into_iter()
-            .take(25)
+            .take(24)
             .map(|item| {
-                let icon = if !item.exe_path.is_empty() {
-                    extract_icon_for_path(&item.exe_path, None)
-                        .unwrap_or_else(|| generate_fallback_squircle_icon(&item.name))
+                let aumid = query_process_aumid(item.pid);
+                let fb_hwnd = find_best_app_window_for_item(&item);
+                let extracted = if !item.exe_path.is_empty() || aumid.is_some() || fb_hwnd.is_some()
+                {
+                    extract_icon_for_app(&item.exe_path, aumid.as_deref(), fb_hwnd)
                 } else {
-                    generate_fallback_squircle_icon(&item.name)
+                    None
                 };
-                TrayPopupEntry { item, icon }
+                match extracted {
+                    Some(icon) => TrayPopupEntry {
+                        item,
+                        icon,
+                        is_fallback: false,
+                    },
+                    None => {
+                        let icon = generate_fallback_squircle_icon(&item.name);
+                        TrayPopupEntry {
+                            item,
+                            icon,
+                            is_fallback: true,
+                        }
+                    }
+                }
             })
             .collect();
 
-        let cols = 5usize;
-        let cell = 52.0_f32;
+        let cols = 4usize;
+        let cell_w = 74.0_f32;
+        let cell_h = 64.0_f32;
+        let gap = 6.0_f32;
         let pad = 12.0_f32;
         let header_h = 34.0_f32;
+        let footer_h = 22.0_f32;
         let rows = if self.entries.is_empty() {
             1usize
         } else {
             (self.entries.len() + cols - 1) / cols
         };
 
-        self.w_dips = pad * 2.0 + cols as f32 * cell + (cols - 1) as f32 * 4.0;
-        self.h_dips = header_h + pad + rows as f32 * cell + (rows.saturating_sub(1)) as f32 * 4.0 + pad;
+        self.w_dips = pad * 2.0 + cols as f32 * cell_w + (cols - 1) as f32 * gap;
+        self.h_dips = header_h
+            + pad
+            + rows as f32 * cell_h
+            + (rows.saturating_sub(1)) as f32 * gap
+            + 8.0
+            + footer_h;
 
         let w_px = (self.w_dips * self.dpi_scale).ceil() as i32;
         let h_px = (self.h_dips * self.dpi_scale).ceil() as i32;
@@ -273,13 +311,14 @@ impl TrayPopup {
             Some(TrayHit::App(idx)) => self
                 .entries
                 .get(idx)
-                .map(|e| e.item.name.clone())
+                .map(|e| {
+                    if !e.item.tooltip.is_empty() {
+                        e.item.tooltip.clone()
+                    } else {
+                        e.item.name.clone()
+                    }
+                })
                 .unwrap_or_else(|| format!("Khay hệ thống ({})", self.entries.len())),
-            Some(TrayHit::CloseApp(idx)) => self
-                .entries
-                .get(idx)
-                .map(|e| format!("Đóng {}", e.item.name))
-                .unwrap_or_else(|| "Đóng ứng dụng".to_string()),
             Some(TrayHit::NativeOverflow) => "Mở khay Windows gốc (Win+B)".to_string(),
             None => format!("Khay hệ thống ({})", self.entries.len()),
         };
@@ -341,8 +380,8 @@ impl TrayPopup {
             self.hits.push((TrayHit::NativeOverflow, native_btn));
 
             if let Ok(fb) = dc.CreateSolidColorBrush(&fg, None) {
-                let title_disp = if header_title.chars().count() > 26 {
-                    let cut: String = header_title.chars().take(25).collect();
+                let title_disp = if header_title.chars().count() > 30 {
+                    let cut: String = header_title.chars().take(29).collect();
                     format!("{}…", cut)
                 } else {
                     header_title
@@ -366,8 +405,8 @@ impl TrayPopup {
             // Subtle divider line below header
             if let Ok(b) = dc.CreateSolidColorBrush(&border, None) {
                 dc.DrawLine(
-                    windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: 10.0, y: 34.0 },
-                    windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                    D2D_POINT_2F { x: 10.0, y: 34.0 },
+                    D2D_POINT_2F {
                         x: self.w_dips - 10.0,
                         y: 34.0,
                     },
@@ -387,7 +426,7 @@ impl TrayPopup {
                             left: 12.0,
                             top: 42.0,
                             right: self.w_dips - 12.0,
-                            bottom: self.h_dips - 12.0,
+                            bottom: self.h_dips - 24.0,
                         },
                         &sb,
                         Default::default(),
@@ -395,9 +434,10 @@ impl TrayPopup {
                     );
                 }
             } else {
-                let cols = 5usize;
-                let cell = 52.0_f32;
-                let gap = 4.0_f32;
+                let cols = 4usize;
+                let cell_w = 74.0_f32;
+                let cell_h = 64.0_f32;
+                let gap = 6.0_f32;
                 let start_x = 12.0_f32;
                 let start_y = 44.0_f32;
                 let icon_sz = 30.0_f32;
@@ -405,20 +445,16 @@ impl TrayPopup {
                 for (idx, bmp_opt) in bitmaps.iter().enumerate() {
                     let col = idx % cols;
                     let row = idx / cols;
-                    let x0 = start_x + col as f32 * (cell + gap);
-                    let y0 = start_y + row as f32 * (cell + gap);
+                    let x0 = start_x + col as f32 * (cell_w + gap);
+                    let y0 = start_y + row as f32 * (cell_h + gap);
                     let cell_r = D2D_RECT_F {
                         left: x0,
                         top: y0,
-                        right: x0 + cell,
-                        bottom: y0 + cell,
+                        right: x0 + cell_w,
+                        bottom: y0 + cell_h,
                     };
 
-                    let is_cell_hovered = matches!(
-                        self.hovered,
-                        Some(TrayHit::App(i)) | Some(TrayHit::CloseApp(i)) if i == idx
-                    );
-                    let is_close_hovered = self.hovered == Some(TrayHit::CloseApp(idx));
+                    let is_cell_hovered = self.hovered == Some(TrayHit::App(idx));
 
                     if is_cell_hovered {
                         if let Ok(hb) = dc.CreateSolidColorBrush(&hover_bg, None) {
@@ -433,15 +469,15 @@ impl TrayPopup {
                         }
                     }
 
+                    let ix = x0 + (cell_w - icon_sz) * 0.5;
+                    let iy = y0 + 7.0;
+                    let ir = D2D_RECT_F {
+                        left: ix,
+                        top: iy,
+                        right: ix + icon_sz,
+                        bottom: iy + icon_sz,
+                    };
                     if let Some(bmp) = bmp_opt {
-                        let ix = x0 + (cell - icon_sz) * 0.5;
-                        let iy = y0 + (cell - icon_sz) * 0.5;
-                        let ir = D2D_RECT_F {
-                            left: ix,
-                            top: iy,
-                            right: ix + icon_sz,
-                            bottom: iy + icon_sz,
-                        };
                         dc.DrawBitmap(
                             bmp,
                             Some(&ir),
@@ -452,57 +488,83 @@ impl TrayPopup {
                         );
                     }
 
-                    // Quick-close `×` badge in top-right corner when hovering an app cell
-                    let close_sz = 15.0_f32;
-                    let close_r = D2D_RECT_F {
-                        left: cell_r.right - close_sz - 1.5,
-                        top: cell_r.top + 1.5,
-                        right: cell_r.right - 1.5,
-                        bottom: cell_r.top + 1.5 + close_sz,
-                    };
-                    if is_cell_hovered {
-                        let cx = (close_r.left + close_r.right) * 0.5;
-                        let cy = (close_r.top + close_r.bottom) * 0.5;
-                        let badge_bg = if is_close_hovered {
-                            rgba(0.92, 0.26, 0.24, 0.96)
-                        } else if self.dark {
-                            rgba(1.0, 1.0, 1.0, 0.22)
-                        } else {
-                            rgba(0.0, 0.0, 0.0, 0.28)
-                        };
-                        if let Ok(cb) = dc.CreateSolidColorBrush(&badge_bg, None) {
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F { x: cx, y: cy },
-                                    radiusX: close_sz * 0.5,
-                                    radiusY: close_sz * 0.5,
+                    // If fallback squircle was used, overlay a crisp bold monogram letter so it is NEVER blank!
+                    if let Some(entry) = self.entries.get(idx) {
+                        if entry.is_fallback {
+                            let mono: String = entry
+                                .item
+                                .name
+                                .chars()
+                                .find(|c| c.is_alphanumeric())
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "?".into());
+                            if let Ok(wb) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96), None) {
+                                let mw = to_wide(&mono);
+                                dc.DrawText(
+                                    &mw[..mw.len().saturating_sub(1)],
+                                    &self.mono_fmt,
+                                    &ir,
+                                    &wb,
+                                    Default::default(),
+                                    Default::default(),
+                                );
+                            }
+                        }
+
+                        // Always display crisp app name directly beneath each icon so all info is visible at a glance
+                        let short_lbl = truncate_tile_label(&entry.item.name, 11);
+                        let lbl_col = if is_cell_hovered { fg } else { sub_fg };
+                        if let Ok(lb) = dc.CreateSolidColorBrush(&lbl_col, None) {
+                            let lw = to_wide(&short_lbl);
+                            dc.DrawText(
+                                &lw[..lw.len().saturating_sub(1)],
+                                &self.label_fmt,
+                                &D2D_RECT_F {
+                                    left: x0 + 2.0,
+                                    top: y0 + 40.0,
+                                    right: x0 + cell_w - 2.0,
+                                    bottom: y0 + cell_h - 3.0,
                                 },
-                                &cb,
+                                &lb,
+                                Default::default(),
+                                Default::default(),
                             );
                         }
-                        if let Ok(xb) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96), None) {
-                            let d = 3.1_f32;
-                            dc.DrawLine(
-                                D2D_POINT_2F { x: cx - d, y: cy - d },
-                                D2D_POINT_2F { x: cx + d, y: cy + d },
-                                &xb,
-                                1.4,
-                                None,
-                            );
-                            dc.DrawLine(
-                                D2D_POINT_2F { x: cx + d, y: cy - d },
-                                D2D_POINT_2F { x: cx - d, y: cy + d },
-                                &xb,
-                                1.4,
-                                None,
-                            );
-                        }
-                        // Push CloseApp hit BEFORE App hit so clicking `×` always wins
-                        self.hits.push((TrayHit::CloseApp(idx), close_r));
                     }
 
                     self.hits.push((TrayHit::App(idx), cell_r));
                 }
+            }
+
+            // Subtle bottom hint bar
+            let foot_y = self.h_dips - 22.0;
+            if let Ok(b) = dc.CreateSolidColorBrush(&border, None) {
+                dc.DrawLine(
+                    D2D_POINT_2F { x: 10.0, y: foot_y },
+                    D2D_POINT_2F {
+                        x: self.w_dips - 10.0,
+                        y: foot_y,
+                    },
+                    &b,
+                    0.6,
+                    None,
+                );
+            }
+            if let Ok(sb) = dc.CreateSolidColorBrush(&sub_fg, None) {
+                let hw = to_wide("Click trái: Mở ứng dụng  ·  Chuột phải: Đóng / Tùy chọn");
+                dc.DrawText(
+                    &hw[..hw.len().saturating_sub(1)],
+                    &self.label_fmt,
+                    &D2D_RECT_F {
+                        left: 8.0,
+                        top: foot_y + 1.0,
+                        right: self.w_dips - 8.0,
+                        bottom: self.h_dips - 2.0,
+                    },
+                    &sb,
+                    Default::default(),
+                    Default::default(),
+                );
             }
 
             let _ = dc.EndDraw(None, None);
@@ -534,14 +596,6 @@ impl TrayPopup {
             .map(|(h, _)| *h);
 
         match hit {
-            Some(TrayHit::CloseApp(idx)) => {
-                if idx < self.entries.len() {
-                    let removed = self.entries.remove(idx);
-                    self.hovered = None;
-                    self.emit(UiCommand::QuitTrayApp(removed.item));
-                    self.render();
-                }
-            }
             Some(TrayHit::App(idx)) => {
                 if let Some(entry) = self.entries.get(idx) {
                     let item = entry.item.clone();
@@ -566,11 +620,7 @@ impl TrayPopup {
             .find(|(_, r)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
             .map(|(h, _)| *h);
 
-        let app_idx = match hit {
-            Some(TrayHit::App(idx)) | Some(TrayHit::CloseApp(idx)) => Some(idx),
-            _ => None,
-        };
-        if let Some(idx) = app_idx {
+        if let Some(TrayHit::App(idx)) = hit {
             if let Some(entry) = self.entries.get(idx) {
                 let item = entry.item.clone();
                 let mut pt = POINT { x: x_px, y: y_px };
@@ -585,6 +635,16 @@ impl TrayPopup {
                 });
             }
         }
+    }
+}
+
+fn truncate_tile_label(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() > max_chars {
+        let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut)
+    } else {
+        trimmed.to_string()
     }
 }
 

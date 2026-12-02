@@ -13,7 +13,7 @@
 
 Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github.com/0xAndyNew/Doc-MacOs/releases/latest)**:
 
-1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.7`).
+1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.8`).
 2. Nhấn đúp để cài đặt (tự cài vào `%LOCALAPPDATA%\Programs\MacDock`, tạo shortcut Desktop / Start Menu, tùy chọn tự khởi động cùng Windows và hỗ trợ gỡ cài đặt chuẩn trong *Settings → Apps*).
 3. Không cần cài thêm Visual C++ Redistributable hay runtime ngoài.
 
@@ -35,10 +35,10 @@ Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github
   - **Chấm xanh lá nổi bật** bên dưới biểu tượng các ứng dụng đang chạy.
 
 ### 3. Thay thế hoàn toàn Taskbar Windows 11
-- **Tự động ẩn hoàn toàn Taskbar Windows 11** (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd` trên đa màn hình) và **khôi phục nguyên trạng 100%** khi thoát, crash hoặc nhấn phím tắt khẩn cấp.
+- **Tự động ẩn hoàn toàn Taskbar Windows 11 & khởi động tức thì** (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd` trên đa màn hình, bỏ độ trễ Startup Delay của Windows 11, giữ ẩn xuyên suốt lúc Restart/Shutdown khi bật tự khởi động, và **khôi phục nguyên trạng 100%** khi thoát, crash hoặc nhấn phím tắt khẩn cấp).
 - **Nút Windows Start** tích hợp ngay góc trái thanh Dock (click trái mở Start Menu, chuột phải mở menu nhanh Settings, Task Manager, Terminal, Explorer, Lock, Sleep, Restart, Shut Down).
-- **Icon Windows sắc nét nguyên bản** (tự động trích xuất độ phân giải cao 256px, căn chỉnh viền gọn gàng).
-- **Control Center & Khay hệ thống (`^ System Tray`) tích hợp ngay trên Dock**: gom gọn đồng hồ, ngày tháng, tên ứng dụng đang mở, khay ứng dụng chạy nền (`^` cho NVIDIA, Zalo, UniKey, EVKey, Discord... kèm nút đóng/Force Quit nhanh), thanh chỉnh kích thước Dock, độ phóng đại, chế độ Ghim / Tự ẩn, âm lượng hệ thống và Wi-Fi.
+- **Icon Windows sắc nét nguyên bản & tự phục hồi shortcut hỏng** (tự động trích xuất độ phân giải cao 256px, hỗ trợ Control Panel / MMC / WindowsApps và tự sửa đường dẫn khi shortcut Desktop bị dọn hoặc app Electron cập nhật phiên bản).
+- **Control Center & Khay hệ thống (`^ System Tray`) tích hợp ngay trên Dock**: gom gọn đồng hồ, ngày tháng, tên ứng dụng đang mở, khay ứng dụng chạy nền (`^` cho NVIDIA, Zalo, UniKey, EVKey, KeePass, Discord... hiển thị tên + tooltip đầy đủ, click trái mở/khôi phục cửa sổ thu nhỏ chuẩn Windows, chuột phải để Ghim vào Dock / Đóng / Force Quit), thanh chỉnh kích thước Dock, độ phóng đại, chế độ Ghim / Tự ẩn, âm lượng hệ thống và Wi-Fi.
 - **Spotlight Search (`Alt + Space`, tùy chỉnh phím tắt)**: tìm kiếm siêu nhanh không phân biệt dấu tiếng Việt cho ứng dụng, cửa sổ đang mở, tệp/thư mục toàn Windows, phép tính nhanh và tìm Google; có tùy chọn bật/tắt icon kính lúp ngay trên Dock.
 - **Huy hiệu đếm cửa sổ & ghim ứng dụng UWP/Microsoft Store**: tự động nhận diện AUMID (`shell:AppsFolder\...`) để ghim/mở các ứng dụng Store (Terminal, Calculator, Settings, Photos...) bền vững kể cả sau khi cập nhật.
 

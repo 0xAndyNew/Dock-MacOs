@@ -1,5 +1,9 @@
 use super::{from_wide_slice, to_wide};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use windows::core::{s, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL};
@@ -14,8 +18,9 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
-    REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_REBOOT, EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER,
@@ -196,7 +201,175 @@ fn get_input_language() -> String {
     }
 }
 
-pub fn set_launch_at_startup(enable: bool) -> bool {
+const STARTUP_TASK_NAME: &str = "MacDockAutoStart";
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+static STARTUP_TASK_KNOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a Task Scheduler 1.2 XML definition for zero-delay logon startup under the current user.
+pub fn build_startup_task_xml(exe_path: &Path, user_id: &str) -> String {
+    let exe_str = exe_path.to_string_lossy();
+    let work_dir = exe_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let escaped_user = xml_escape(user_id);
+    let escaped_cmd = xml_escape(&format!("\"{}\"", exe_str));
+    let escaped_dir = xml_escape(&work_dir);
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Launch MacDock immediately at Windows logon without Explorer startup delay</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{user}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{user}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>4</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <WorkingDirectory>{dir}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        user = escaped_user,
+        cmd = escaped_cmd,
+        dir = escaped_dir,
+    )
+}
+
+fn current_windows_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    if user.trim().is_empty() {
+        return None;
+    }
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.trim().is_empty() => Some(format!("{}\\{}", domain.trim(), user.trim())),
+        _ => Some(user.trim().to_string()),
+    }
+}
+
+fn try_register_startup_task(exe_path: &Path) -> bool {
+    let Some(user_id) = current_windows_user_id() else {
+        return false;
+    };
+    let xml = build_startup_task_xml(exe_path, &user_id);
+    // Write UTF-16LE with BOM so schtasks preserves Vietnamese/Unicode usernames & paths cleanly
+    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    let tmp_xml = std::env::temp_dir().join(format!(
+        "macdock_startup_task_{}.xml",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp_xml, &utf16_bytes).is_err() {
+        return false;
+    }
+
+    let ok = Command::new("schtasks.exe")
+        .args(["/Create", "/F", "/TN", STARTUP_TASK_NAME, "/XML"])
+        .arg(&tmp_xml)
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let _ = std::fs::remove_file(&tmp_xml);
+    if ok {
+        STARTUP_TASK_KNOWN_ACTIVE.store(true, Ordering::SeqCst);
+    }
+    ok
+}
+
+fn delete_startup_task() {
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/F", "/TN", STARTUP_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .status();
+    STARTUP_TASK_KNOWN_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+fn query_startup_task_exists() -> bool {
+    let exists = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", STARTUP_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    STARTUP_TASK_KNOWN_ACTIVE.store(exists, Ordering::SeqCst);
+    exists
+}
+
+/// Disables Windows 10/11 Explorer's built-in ~10-second startup delay for user-mode startup apps
+/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize`), requiring no admin rights.
+pub fn set_explorer_zero_startup_delay() {
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize");
+        let mut hkey = Default::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let zero = 0u32.to_le_bytes();
+            for val_name in ["StartupDelayInMSec", "WaitForIdleState"] {
+                let n = to_wide(val_name);
+                let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), 0, REG_DWORD, Some(&zero));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn has_run_registry_entry() -> bool {
     unsafe {
         let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let name = to_wide("MacDock");
@@ -205,33 +378,112 @@ pub fn set_launch_at_startup(enable: bool) -> bool {
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             0,
-            KEY_SET_VALUE,
+            KEY_READ,
             &mut hkey,
         )
         .is_err()
         {
             return false;
         }
+        let mut size: u32 = 0;
+        let exists = RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, None, None, Some(&mut size))
+            .is_ok()
+            && size > 0;
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
 
-        let ok = if enable {
-            if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\"", exe.to_string_lossy());
-                let wide = to_wide(&cmd);
-                let bytes = std::slice::from_raw_parts(
-                    wide.as_ptr() as *const u8,
-                    wide.len() * std::mem::size_of::<u16>(),
-                );
-                RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok()
-            } else {
-                false
-            }
+fn set_run_registry_entry(exe_path: Option<&Path>) -> bool {
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let name = to_wide("MacDock");
+        let mut hkey = Default::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_err()
+        {
+            return false;
+        }
+
+        let ok = if let Some(exe) = exe_path {
+            let cmd = format!("\"{}\"", exe.to_string_lossy());
+            let wide = to_wide(&cmd);
+            let bytes = std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * std::mem::size_of::<u16>(),
+            );
+            RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok()
         } else {
-            RegDeleteValueW(hkey, PCWSTR(name.as_ptr())).is_ok()
+            let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            true
         };
 
         let _ = RegCloseKey(hkey);
         ok
     }
+}
+
+/// Fast non-blocking check suitable for `WM_QUERYENDSESSION` / `WM_ENDSESSION`.
+pub fn is_launch_at_startup_fast() -> bool {
+    STARTUP_TASK_KNOWN_ACTIVE.load(Ordering::SeqCst) || has_run_registry_entry()
+}
+
+/// Registers or removes instant Windows logon startup for a specific executable path.
+/// Prefers Task Scheduler `LogonTrigger` (zero Explorer delay) and falls back cleanly to
+/// `HKCU\...\Run` paired with `Explorer\Serialize\StartupDelayInMSec = 0`.
+pub fn set_launch_at_startup_for_path(exe_path: &Path, enable: bool) -> bool {
+    if enable {
+        set_explorer_zero_startup_delay();
+        if try_register_startup_task(exe_path) {
+            // Remove legacy Run key so Windows does not double-launch MacDock
+            let _ = set_run_registry_entry(None);
+            return true;
+        }
+        set_run_registry_entry(Some(exe_path))
+    } else {
+        delete_startup_task();
+        set_run_registry_entry(None)
+    }
+}
+
+pub fn set_launch_at_startup(enable: bool) -> bool {
+    if !enable {
+        delete_startup_task();
+        return set_run_registry_entry(None);
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    set_launch_at_startup_for_path(&exe, true)
+}
+
+/// Background startup self-upgrade: removes Windows 11's 10-second Explorer startup delay and
+/// refreshes Task Scheduler status when the user already enabled launch-at-startup.
+pub fn optimize_existing_startup_async(config_enabled: bool) {
+    std::thread::spawn(move || {
+        let has_run = has_run_registry_entry();
+        let has_task = query_startup_task_exists();
+        if config_enabled || has_run || has_task {
+            set_explorer_zero_startup_delay();
+            if !has_task {
+                if let Ok(exe) = std::env::current_exe() {
+                    if try_register_startup_task(&exe) {
+                        let _ = set_run_registry_entry(None);
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub fn lock_screen() {

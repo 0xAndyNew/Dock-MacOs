@@ -1,7 +1,7 @@
 use super::window_tracker::{
-    focus_window, force_quit_pids, friendly_app_name, query_process_exe_path,
+    focus_window, force_quit_pids, friendly_app_name, query_process_aumid, query_process_exe_path,
 };
-use super::{from_wide_slice, send_key_chord, shell_open, to_wide};
+use super::{from_wide_slice, launch_app, send_key_chord, to_wide, RectI};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{s, PCWSTR, PWSTR};
@@ -19,8 +19,12 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, PostMessageW, ShowWindow, SW_SHOW, WM_CLOSE,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, ShowWindow, SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE,
+    GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 const TRAY_HOST_CLASSES: [&str; 3] = [
@@ -32,6 +36,7 @@ const TRAY_HOST_CLASSES: [&str; 3] = [
 #[derive(Debug, Clone)]
 pub struct TrayAppItem {
     pub name: String,
+    pub tooltip: String,
     pub exe_path: String,
     pub pid: u32,
     pub uia_name: Option<String>,
@@ -41,9 +46,9 @@ pub struct TrayAppItem {
 
 type K32EnumProcessesFn = unsafe extern "system" fn(*mut u32, u32, *mut u32) -> i32;
 
-/// Maps lowercase executable filename (e.g. `idman.exe`) -> `(full_exe_path, pid)` for all running processes.
-fn enumerate_running_process_map() -> HashMap<String, (String, u32)> {
-    let mut map = HashMap::new();
+/// Maps lowercase executable filename (e.g. `idman.exe`) -> `(full_exe_path, all_pids)` for all running processes.
+fn enumerate_running_process_map() -> HashMap<String, (String, Vec<u32>)> {
+    let mut map: HashMap<String, (String, Vec<u32>)> = HashMap::new();
     let own_pid = unsafe { GetCurrentProcessId() };
     let mut pids = vec![0u32; 2048];
     let mut bytes_returned = 0u32;
@@ -70,7 +75,12 @@ fn enumerate_running_process_map() -> HashMap<String, (String, u32)> {
                                 .and_then(|n| n.to_str())
                             {
                                 let key = fname.to_ascii_lowercase();
-                                map.entry(key).or_insert((full_path, pid));
+                                let entry = map
+                                    .entry(key)
+                                    .or_insert_with(|| (full_path.clone(), Vec::new()));
+                                if !entry.1.contains(&pid) {
+                                    entry.1.push(pid);
+                                }
                             }
                         }
                     }
@@ -168,16 +178,47 @@ unsafe fn query_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
     }
 }
 
-fn is_chrome_uia_button(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    name.trim().is_empty()
-        || lower.contains("start")
-        || lower.contains("search")
+/// Returns `true` if a UIA button inside a Windows Taskbar / Tray host is a Taskbar app button
+/// (like `"KeePass 2 pinned"` or `"Chrome - 1 running window"`) or built-in Windows shell chrome
+/// rather than a genuine System Tray icon.
+pub fn is_non_tray_uia_button(
+    name: &str,
+    automation_id: &str,
+    class_name: &str,
+    is_overflow: bool,
+) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let aid_lower = automation_id.trim().to_ascii_lowercase();
+    let cls_lower = class_name.trim().to_ascii_lowercase();
+
+    // 1. Reject Windows 11/10 Taskbar pinned & running app buttons (NEVER System Tray icons!)
+    if aid_lower.starts_with("appid:")
+        || cls_lower.contains("tasklistbutton")
+        || cls_lower.contains("taskbarframe")
+        || cls_lower.contains("startbutton")
+        || cls_lower.contains("searchbutton")
+        || cls_lower.contains("experiencetogglebutton")
+        || lower.ends_with(" pinned")
+        || lower.contains(" running window")
+    {
+        return true;
+    }
+
+    // 2. Reject built-in Windows Taskbar & System Tray chrome controls
+    if lower == "start"
+        || lower == "search"
+        || lower.starts_with("search ")
         || lower.contains("task view")
         || lower.contains("widgets")
+        || lower.contains("copilot")
         || lower.contains("show desktop")
         || lower.contains("system tray chevron")
         || lower.contains("show hidden icons")
+        || lower.contains("notification chevron")
         || lower.contains("system clock")
         || lower.contains("notification")
         || lower.contains("quick settings")
@@ -189,11 +230,43 @@ fn is_chrome_uia_button(name: &str) -> bool {
         || lower.contains("network")
         || lower.contains("wi-fi")
         || lower.contains("internet access")
+        || lower.contains("accessibility")
+        || lower.contains("touch keyboard")
+        || lower.contains("pen menu")
+        || lower.contains("virtual touchpad")
+        || lower.contains("meet now")
+        || lower.contains("news and interests")
+    {
+        return true;
+    }
+
+    // 3. On the main `Shell_TrayWnd`, ONLY accept genuine System Tray notification icon elements
+    //    (Win11 `NotifyItemIcon` / `SystemTray.NormalButton`, or Win10 `ToolbarWindow32` notification buttons).
+    if !is_overflow {
+        let is_real_tray_control = aid_lower == "notifyitemicon"
+            || cls_lower.contains("notifyicon")
+            || cls_lower.contains("systemtray.normalbutton")
+            || cls_lower.contains("toolbarwindow32");
+        if !is_real_tray_control {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn format_tooltip_full(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join(" — ")
 }
 
 /// Discovers ALL running background System Tray apps (both visible taskbar tray icons AND Windows 11
-/// hidden overflow chevron apps like NVIDIA, Garena, EVKey, IDM, FxSound, OneDrive, UniKey, Telegram...).
-/// Works reliably even when the native Windows Taskbar is hidden!
+/// hidden overflow chevron apps like NVIDIA, Garena, EVKey, IDM, FxSound, OneDrive, UniKey, KeePass, Telegram...).
+/// Strictly filters out Windows 11 Taskbar pinned/running app buttons so zero blank phantom icons appear!
 pub fn list_tray_icons() -> Vec<TrayAppItem> {
     let running = enumerate_running_process_map();
     let mut items: Vec<TrayAppItem> = Vec::new();
@@ -201,7 +274,7 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
     let mut seen_names: HashSet<String> = HashSet::new();
 
     // 1. Scan Windows 11 `HKCU\Control Panel\NotifyIconSettings` matched against currently running processes!
-    //    This reliably finds EVERY hidden-overflow & visible tray app with its real `.exe` path & icon.
+    //    This reliably finds EVERY hidden-overflow & visible tray app with its real `.exe` path, PID & icon.
     unsafe {
         let root_path = to_wide(r"Control Panel\NotifyIconSettings");
         let mut root_key = HKEY::default();
@@ -252,21 +325,40 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
                             .unwrap_or("")
                             .to_ascii_lowercase();
                         if !fname.is_empty() && !is_ignored_system_tray_exe(&fname) {
-                            if let Some((real_exe, pid)) = running.get(&fname) {
+                            if let Some((real_exe, pids)) = running.get(&fname) {
                                 let exe_key = real_exe.to_ascii_lowercase();
                                 if seen_exes.insert(exe_key) {
-                                    let tooltip = query_reg_string(sub_key, "InitialTooltip")
-                                        .map(|t| t.lines().next().unwrap_or("").trim().to_string())
-                                        .filter(|t| !t.is_empty());
-                                    let display_name = tooltip
+                                    let raw_tooltip = query_reg_string(sub_key, "InitialTooltip");
+                                    let first_line = raw_tooltip
+                                        .as_deref()
+                                        .and_then(|t| t.lines().next())
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                        .map(str::to_string);
+                                    let display_name = first_line
                                         .unwrap_or_else(|| friendly_app_name(real_exe, &fname));
+                                    let full_tooltip = raw_tooltip
+                                        .as_deref()
+                                        .map(format_tooltip_full)
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or_else(|| display_name.clone());
                                     let is_promoted =
                                         query_reg_dword(sub_key, "IsPromoted").unwrap_or(0) != 0;
+                                    // Prefer the PID that actually owns a real app window when an app has multiple processes
+                                    let primary_pid = find_best_app_window_for_pids(pids)
+                                        .and_then(|h| {
+                                            let mut wp = 0u32;
+                                            GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut wp));
+                                            (wp != 0).then_some(wp)
+                                        })
+                                        .or_else(|| pids.first().copied())
+                                        .unwrap_or(0);
                                     seen_names.insert(display_name.to_ascii_lowercase());
                                     items.push(TrayAppItem {
                                         name: display_name,
+                                        tooltip: full_tooltip,
                                         exe_path: real_exe.clone(),
-                                        pid: *pid,
+                                        pid: primary_pid,
                                         uia_name: None,
                                         is_hidden_overflow: !is_promoted,
                                         index: items.len(),
@@ -282,8 +374,8 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
         }
     }
 
-    // 2. Also scan live UI Automation buttons across Shell_TrayWnd + Win11 Overflow XAML Island + Win10 Overflow!
-    //    Attaches live `uia_name` to matched apps (for native 1-click tray invocation) and catches any UWP/custom tray items.
+    // 2. Also scan live UI Automation tray buttons (strictly filtered to real `NotifyItemIcon` / overflow icons!)
+    //    Attaches live `uia_name` & fresh tooltip to matched apps and catches any UWP/custom tray items.
     unsafe {
         if let Ok(uia) =
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
@@ -312,7 +404,15 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
                     for i in 0..count {
                         let Ok(el) = found.GetElement(i) else { continue };
                         let raw_name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                        if is_chrome_uia_button(&raw_name) {
+                        let aid = el
+                            .CurrentAutomationId()
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        let el_cls = el
+                            .CurrentClassName()
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        if is_non_tray_uia_button(&raw_name, &aid, &el_cls, is_overflow) {
                             continue;
                         }
                         let clean_name = raw_name
@@ -321,18 +421,28 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
                             .unwrap_or(&raw_name)
                             .trim()
                             .to_string();
+                        let full_tip = format_tooltip_full(&raw_name);
                         let lower_clean = clean_name.to_ascii_lowercase();
 
-                        // Try matching an already discovered registry tray item so it gets the live UIA handle!
+                        // Try matching an already discovered registry tray item so it gets the live UIA handle & tooltip!
                         let mut matched_existing = false;
                         for it in &mut items {
                             let il = it.name.to_ascii_lowercase();
+                            let exe_stem = Path::new(&it.exe_path)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
                             if il == lower_clean
                                 || lower_clean.contains(&il)
                                 || il.contains(&lower_clean)
+                                || (exe_stem.len() >= 3 && lower_clean.contains(&exe_stem))
                             {
                                 if it.uia_name.is_none() {
                                     it.uia_name = Some(raw_name.clone());
+                                }
+                                if !full_tip.is_empty() {
+                                    it.tooltip = full_tip.clone();
                                 }
                                 matched_existing = true;
                                 break;
@@ -340,22 +450,27 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
                         }
 
                         if !matched_existing && seen_names.insert(lower_clean.clone()) {
-                            // Try matching a running process by name token for its real icon
+                            // Try matching a running process by name token for its real icon & PID
                             let mut matched_exe = String::new();
                             let mut matched_pid = 0u32;
-                            for (fname, (fpath, pid)) in &running {
+                            for (fname, (fpath, pids)) in &running {
                                 let stem = fname.strip_suffix(".exe").unwrap_or(fname);
                                 if stem.len() >= 3
                                     && !is_ignored_system_tray_exe(fname)
                                     && lower_clean.contains(stem)
                                 {
                                     matched_exe = fpath.clone();
-                                    matched_pid = *pid;
+                                    matched_pid = pids.first().copied().unwrap_or(0);
                                     break;
                                 }
                             }
                             items.push(TrayAppItem {
-                                name: clean_name,
+                                name: clean_name.clone(),
+                                tooltip: if full_tip.is_empty() {
+                                    clean_name
+                                } else {
+                                    full_tip
+                                },
                                 exe_path: matched_exe,
                                 pid: matched_pid,
                                 uia_name: Some(raw_name),
@@ -369,7 +484,6 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
         }
     }
 
-    // Sort cleanly: hidden overflow apps first (like the chevron popup), then visible tray apps alphabetically
     items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     for (idx, it) in items.iter_mut().enumerate() {
         it.index = idx;
@@ -426,66 +540,283 @@ pub fn invoke_tray_icon(target_name: &str) -> bool {
     false
 }
 
-/// Finds a top-level window belonging to `target_pid` (preferring one with a title) and shows/focuses it.
-fn try_restore_pid_window(target_pid: u32) -> bool {
-    if target_pid == 0 {
-        return false;
+/// Pure scorer determining whether a top-level Win32 window is a genuine restorable main app window
+/// (including windows hidden to the System Tray via `SW_HIDE` + `SW_MINIMIZE`), while rejecting
+/// invisible IME, GDI+, COM, NotifyIcon sink, and 0x0 helper windows.
+pub fn score_tray_restore_window(
+    title: &str,
+    class_name: &str,
+    style: u32,
+    ex_style: u32,
+    has_owner: bool,
+    is_visible: bool,
+    normal_rect: RectI,
+) -> Option<i32> {
+    const WS_CHILD_MASK: u32 = 0x4000_0000;
+    const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+    const WS_SYSMENU_MASK: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX_MASK: u32 = 0x0002_0000;
+
+    if (style & WS_CHILD_MASK) != 0 {
+        return None;
+    }
+    if has_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return None;
+    }
+
+    let cls_l = class_name.trim().to_ascii_lowercase();
+    let title_t = title.trim();
+    let title_l = title_t.to_ascii_lowercase();
+
+    // Reject internal Win32/COM/IME/GDI+/Tray helper windows
+    if cls_l.is_empty()
+        || matches!(
+            cls_l.as_str(),
+            "ime"
+                | "msctfime ui"
+                | "gdi+ hook window class"
+                | "olemainthreadwndclass"
+                | "cicmarshalwndclass"
+                | "tooltips_class32"
+                | "dummydwmlistenerwindow"
+                | "ms_webcheckmonitor"
+                | "mediacontextnotificationwindow"
+                | "systemresourcenotifywindow"
+                | "workerw"
+                | "progman"
+        )
+        || cls_l.contains("notifyicon")
+        || cls_l.contains("trayicon")
+        || cls_l.contains("messagewindow")
+    {
+        return None;
+    }
+
+    if title_t.is_empty()
+        || matches!(
+            title_l.as_str(),
+            "default ime"
+                | "msctfime ui"
+                | "gdi+ window"
+                | "olemainthreadwndname"
+                | "cicmarshalwnd"
+                | "m"
+                | "hidden window"
+        )
+        || title_l.starts_with("gdi+ window (")
+    {
+        return None;
+    }
+
+    if normal_rect.width() < 160 || normal_rect.height() < 90 {
+        return None;
+    }
+
+    let mut score = 0i32;
+    if is_visible {
+        score += 120;
+    }
+    score += 60; // verified meaningful non-empty title
+    if (style & WS_CAPTION_MASK) == WS_CAPTION_MASK {
+        score += 50;
+    }
+    if (style & (WS_SYSMENU_MASK | WS_MINIMIZEBOX_MASK)) != 0 {
+        score += 30;
+    }
+    if normal_rect.width() >= 240 && normal_rect.height() >= 160 {
+        score += 30;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        score -= 80;
+    }
+
+    if score >= 90 {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+/// Finds the highest-scoring real application top-level window across all PIDs of a tray app
+/// (works for both visible windows AND windows hidden to System Tray via `SW_HIDE`!).
+pub fn find_best_app_window_for_pids(pids: &[u32]) -> Option<isize> {
+    if pids.is_empty() {
+        return None;
     }
     struct Ctx {
-        target_pid: u32,
+        pid_set: HashSet<u32>,
         best_hwnd: isize,
+        best_score: i32,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == ctx.target_pid && IsWindow(hwnd).as_bool() {
-            let title_len = GetWindowTextLengthW(hwnd);
-            if title_len > 0 {
+        if !ctx.pid_set.contains(&pid) || !IsWindow(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let mut tbuf = vec![0u16; (title_len + 1) as usize];
+        let twritten = GetWindowTextW(hwnd, &mut tbuf);
+        let title = String::from_utf16_lossy(&tbuf[..twritten as usize]);
+
+        let mut cbuf = [0u16; 256];
+        let cwritten = GetClassNameW(hwnd, &mut cbuf);
+        let class_name = from_wide_slice(&cbuf[..cwritten as usize]);
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_owner = !GetWindow(hwnd, GW_OWNER).unwrap_or_default().0.is_null();
+        let is_visible = IsWindowVisible(hwnd).as_bool();
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let normal_rect = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            RectI::from(wp.rcNormalPosition)
+        } else {
+            RectI::default()
+        };
+
+        if let Some(score) = score_tray_restore_window(
+            &title,
+            &class_name,
+            style,
+            ex_style,
+            has_owner,
+            is_visible,
+            normal_rect,
+        ) {
+            if score > ctx.best_score {
+                ctx.best_score = score;
                 ctx.best_hwnd = hwnd.0 as isize;
-                return BOOL(0);
             }
         }
         BOOL(1)
     }
 
     let mut ctx = Ctx {
-        target_pid,
+        pid_set: pids.iter().copied().collect(),
         best_hwnd: 0,
+        best_score: i32::MIN,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
-        if ctx.best_hwnd != 0 {
-            let hwnd = HWND(ctx.best_hwnd as *mut _);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            focus_window(ctx.best_hwnd);
-            return true;
-        }
     }
-    false
+    (ctx.best_hwnd != 0).then_some(ctx.best_hwnd)
 }
 
-/// Activates a discovered background System Tray app cleanly:
-/// 1) Native UIA tray button invoke if present
-/// 2) Restore/focus an existing window of that process
-/// 3) Launch/wake single-instance executable directly
+/// Finds the best top-level HWND belonging to a `TrayAppItem` (useful for live icon extraction & restore).
+pub fn find_best_app_window_for_item(item: &TrayAppItem) -> Option<isize> {
+    let pids = find_all_pids_for_tray_item(item);
+    find_best_app_window_for_pids(&pids)
+}
+
+fn has_visible_window_for_pids(pids: &[u32]) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    struct Ctx {
+        pid_set: HashSet<u32>,
+        found: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if ctx.pid_set.contains(&pid)
+            && IsWindow(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetWindowTextLengthW(hwnd) > 0
+        {
+            ctx.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        pid_set: pids.iter().copied().collect(),
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+/// Reliably restores and focuses a real application window (even if it was both `SW_HIDE` and `SW_MINIMIZE` in the tray).
+fn restore_app_hwnd_reliably(hwnd_val: isize) -> bool {
+    let hwnd = HWND(hwnd_val as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let was_maximized = GetWindowPlacement(hwnd, &mut wp).is_ok()
+            && wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if was_maximized {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        } else if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            SwitchToThisWindow(hwnd, true);
+        }
+        focus_window(hwnd_val);
+        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    }
+}
+
+/// Activates/restores a System Tray application identically to Windows System Tray:
+/// 1) Finds and directly restores/unhides the app's real main window across ALL of its PIDs
+///    (works immediately for apps minimized to tray via `SW_HIDE` + `SW_MINIMIZE` like KeePass, EVKey, IDM, Zalo, Edge, Telegram, FxSound).
+/// 2) If the app destroyed its window when minimized to tray, invokes its live UIA tray icon and verifies a window appeared.
+/// 3) Falls back to waking the single-instance executable / Store AUMID so the running app brings its UI to front.
 pub fn activate_tray_item(item: &TrayAppItem) -> bool {
-    if let Some(ref uname) = item.uia_name {
-        if invoke_tray_icon(uname) {
+    let pids = find_all_pids_for_tray_item(item);
+
+    // 1. Direct restore of real main application window (visible OR tray-hidden!)
+    if let Some(hwnd_val) = find_best_app_window_for_pids(&pids) {
+        if restore_app_hwnd_reliably(hwnd_val) {
             return true;
         }
     }
-    if invoke_tray_icon(&item.name) {
+
+    // 2. Try native UIA tray button invoke and verify it actually woke/focused a window
+    let fg_before = unsafe { GetForegroundWindow().0 as isize };
+    let invoked = item
+        .uia_name
+        .as_deref()
+        .map(invoke_tray_icon)
+        .unwrap_or(false)
+        || invoke_tray_icon(&item.name);
+    if invoked {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let fg_after = unsafe { GetForegroundWindow().0 as isize };
+        if fg_after != fg_before || has_visible_window_for_pids(&pids) {
+            return true;
+        }
+    }
+
+    // 3. Single-instance executable / AUMID wake (brings background apps like OneDrive, Discord, Zalo, KeePass, Riot, NVIDIA to front!)
+    let aumid = pids.iter().find_map(|&p| query_process_aumid(p));
+    if !item.exe_path.is_empty() && (Path::new(&item.exe_path).exists() || aumid.is_some()) {
+        launch_app(&item.exe_path, None, aumid.as_deref());
         return true;
     }
-    if try_restore_pid_window(item.pid) {
-        return true;
-    }
-    if !item.exe_path.is_empty() && Path::new(&item.exe_path).exists() {
-        shell_open(&item.exe_path, None);
-        return true;
-    }
-    false
+    invoked
 }
 
 /// Triggers Windows' native System Tray overflow chevron (`Win + B` / UIA chevron invoke).

@@ -7,7 +7,9 @@ use macdock::ui::dock_window::DockApp;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
+};
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
 };
@@ -50,9 +52,11 @@ fn main() {
         )
         .init();
 
-    // 1. Enable crisp Per-Monitor V2 DPI scaling (essential for multi-monitor setups!)
+    // 1. Enable crisp Per-Monitor V2 DPI scaling & boost process priority so MacDock beats heavy
+    //    startup apps (OneDrive/Chrome/Edge) to the desktop right after Windows logon!
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
 
     // 2. Prevent running duplicate instances

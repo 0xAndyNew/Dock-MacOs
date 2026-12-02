@@ -1,6 +1,6 @@
 use crate::config::{DockConfig, ThemeMode};
 use crate::platform::icon_extractor::{
-    extract_icon_for_path, generate_fallback_squircle_icon, IconImage,
+    extract_icon_for_app, generate_fallback_squircle_icon, IconImage,
 };
 use crate::platform::system_info::{
     get_bluetooth_status, get_master_volume, lock_screen, open_airplane_settings,
@@ -8,7 +8,10 @@ use crate::platform::system_info::{
     open_focus_settings, open_hotspot_settings, open_nearby_sharing_settings,
     open_night_light_settings, set_master_volume, toggle_mute, SystemStatus,
 };
-use crate::platform::tray_bridge::{list_tray_icons, TrayAppItem};
+use crate::platform::tray_bridge::{
+    find_best_app_window_for_item, list_tray_icons, TrayAppItem,
+};
+use crate::platform::window_tracker::query_process_aumid;
 use crate::platform::{send_key_chord, to_wide, RectI};
 use crate::render::glass::{apply_acrylic_blur, macos_glass_tint};
 use crate::render::{rgba, CompositionSurface, GpuContext};
@@ -231,8 +234,10 @@ impl ControlCenterPopup {
             .into_iter()
             .take(6)
             .map(|item| {
-                let icon = if !item.exe_path.is_empty() {
-                    extract_icon_for_path(&item.exe_path, None)
+                let aumid = query_process_aumid(item.pid);
+                let fb_hwnd = find_best_app_window_for_item(&item);
+                let icon = if !item.exe_path.is_empty() || aumid.is_some() || fb_hwnd.is_some() {
+                    extract_icon_for_app(&item.exe_path, aumid.as_deref(), fb_hwnd)
                         .unwrap_or_else(|| generate_fallback_squircle_icon(&item.name))
                 } else {
                     generate_fallback_squircle_icon(&item.name)

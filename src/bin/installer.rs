@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
-use macdock::platform::system_info::set_launch_at_startup;
+use macdock::config::persistence::{load_config, save_config};
+use macdock::platform::system_info::{set_launch_at_startup, set_launch_at_startup_for_path};
 use macdock::platform::taskbar::restore_windows_taskbar;
 use macdock::platform::{shell_open, to_wide};
 use std::fs;
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE,
 };
 
-const APP_VERSION: &str = "0.10.7";
+const APP_VERSION: &str = "0.10.8";
 const EMBEDDED_MACDOCK_EXE: &[u8] = include_bytes!("../../target/release/macdock.exe");
 
 fn main() {
@@ -163,17 +164,17 @@ fn run_install() {
     // Register in Windows Installed Apps (Add/Remove Programs)
     register_uninstall_entry(&dir, &app_exe, &uninstaller_exe);
 
-    // Ask whether to auto-launch with Windows
+    // Ask whether to auto-launch with Windows (uses zero-delay Task Scheduler / Serialize startup)
     let startup_ans = msg_box(
         "Khởi động cùng Windows",
-        "Bạn có muốn MacDock tự động chạy mỗi khi mở máy Windows không?",
+        "Bạn có muốn MacDock tự động chạy tức thì ngay khi mở máy Windows (bỏ độ trễ khởi động) không?",
         MB_YESNO | MB_ICONQUESTION,
     );
-    if startup_ans == IDYES.0 {
-        set_startup_for_path(&app_exe);
-    } else {
-        let _ = set_launch_at_startup(false);
-    }
+    let enable_startup = startup_ans == IDYES.0;
+    let _ = set_launch_at_startup_for_path(&app_exe, enable_startup);
+    let mut cfg = load_config();
+    cfg.launch_at_startup = enable_startup;
+    let _ = save_config(&cfg);
 
     // Ask whether to launch MacDock immediately
     let launch_ans = msg_box(
@@ -287,30 +288,6 @@ fn register_uninstall_entry(dir: &Path, app_exe: &Path, uninstaller_exe: &Path) 
         set_reg_dword(hkey, "NoRepair", 1);
 
         let _ = RegCloseKey(hkey);
-    }
-}
-
-fn set_startup_for_path(app_exe: &Path) {
-    unsafe {
-        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        let mut hkey = Default::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            0,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_ok()
-        {
-            let cmd = format!("\"{}\"", app_exe.to_string_lossy());
-            set_reg_sz(hkey, "MacDock", &cmd);
-            let _ = RegCloseKey(hkey);
-        }
     }
 }
 

@@ -26,10 +26,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static PRESERVE_TASKBAR_ON_EXIT: AtomicBool = AtomicBool::new(false);
 const GHOST_STYLES: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
 
 pub fn is_taskbar_hidden() -> bool {
     TASKBAR_HIDDEN.load(Ordering::SeqCst)
+}
+
+/// Marks whether `TaskbarSafetyGuard::drop` should keep Windows Taskbar's `ABS_AUTOHIDE`
+/// intact during a Windows reboot/shutdown so the native taskbar does not flash on next logon.
+pub fn set_preserve_taskbar_on_exit(preserve: bool) {
+    PRESERVE_TASKBAR_ON_EXIT.store(preserve, Ordering::SeqCst);
+}
+
+pub fn should_preserve_taskbar_on_exit() -> bool {
+    PRESERVE_TASKBAR_ON_EXIT.load(Ordering::SeqCst)
+}
+
+/// Policy helper: keep native taskbar auto-hidden across reboot/shutdown ONLY when MacDock is
+/// hiding the taskbar AND configured to launch automatically on next Windows logon.
+pub fn should_preserve_taskbar_during_session_end(
+    hide_windows_taskbar: bool,
+    launch_at_startup: bool,
+) -> bool {
+    hide_windows_taskbar && launch_at_startup
 }
 
 fn backup_file_path() -> PathBuf {
@@ -176,9 +196,19 @@ pub fn hide_windows_taskbar() {
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
 }
 
-/// Repairs taskbar ghosting if Explorer restarted or reset window attributes (lightweight check!).
+/// Repairs taskbar ghosting and auto-hide if Explorer launched late, restarted, or reset window attributes.
 pub fn ensure_taskbar_hidden() {
     let bars = find_all_taskbars();
+    if bars.is_empty() {
+        return;
+    }
+    if !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+        hide_windows_taskbar();
+        return;
+    }
+    if query_windows_autohide() == Some(false) {
+        set_windows_autohide(true);
+    }
     for hwnd in bars {
         if !is_ghosted(hwnd) {
             set_ghost(hwnd, true);
@@ -240,7 +270,9 @@ impl TaskbarSafetyGuard {
 
 impl Drop for TaskbarSafetyGuard {
     fn drop(&mut self) {
-        restore_windows_taskbar();
+        if !should_preserve_taskbar_on_exit() {
+            restore_windows_taskbar();
+        }
     }
 }
 

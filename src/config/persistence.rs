@@ -1,4 +1,5 @@
 use super::DockConfig;
+use crate::platform::heal_missing_pinned_path;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,26 @@ pub fn load_config_from(path: &Path) -> DockConfig {
                     let _ = save_config_to(path, &cfg);
                 }
                 cfg.clamp_values();
+
+                // Self-heal any pinned shortcuts whose Desktop `.lnk` was deleted/moved or whose
+                // Squirrel `app-*` folder updated, so pinned icons never turn into blank squares!
+                let mut healed = false;
+                for app in &mut cfg.pinned_apps {
+                    if let Some(repaired) = heal_missing_pinned_path(&app.name, &app.path) {
+                        tracing::info!(
+                            "Auto-healed missing pinned app '{}' from '{}' -> '{}'",
+                            app.name,
+                            app.path,
+                            repaired
+                        );
+                        app.path = repaired;
+                        healed = true;
+                    }
+                }
+                if healed {
+                    let _ = save_config_to(path, &cfg);
+                }
+
                 cfg
             }
             Err(err) => {

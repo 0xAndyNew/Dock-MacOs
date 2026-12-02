@@ -181,14 +181,17 @@ pub struct DockState {
 
     // Throttling timestamps
     pub last_sys_poll: Instant,
+    initial_sys_poll_done: bool,
 }
 
 impl DockState {
     pub fn new(config: DockConfig) -> Self {
         let monitors = enumerate_monitors();
         let dark_mode = resolve_dark_mode(config.theme);
-        let recycle_bin = query_recycle_bin();
-        let system_status = query_system_status();
+        // Defer synchronous WLAN / Bluetooth / Audio / Recycle Bin queries until after the first
+        // GPU frame renders so cold Windows logon displays the Dock immediately without blocking!
+        let recycle_bin = RecycleBinStatus::default();
+        let system_status = SystemStatus::default();
 
         let mut state = Self {
             config,
@@ -225,6 +228,7 @@ impl DockState {
             layout: None,
             last_pill_screen_rect: RectI::default(),
             last_sys_poll: Instant::now(),
+            initial_sys_poll_done: false,
         };
         state.refresh_windows();
         state
@@ -286,7 +290,8 @@ impl DockState {
 
     pub fn poll_background_status(&mut self) {
         let now = Instant::now();
-        if now.duration_since(self.last_sys_poll).as_millis() >= 1500 {
+        if !self.initial_sys_poll_done || now.duration_since(self.last_sys_poll).as_millis() >= 1500 {
+            self.initial_sys_poll_done = true;
             self.last_sys_poll = now;
             let new_rb = query_recycle_bin();
             if new_rb.is_empty() != self.recycle_bin.is_empty() {

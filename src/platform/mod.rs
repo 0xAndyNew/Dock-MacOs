@@ -13,7 +13,11 @@ pub mod window_tracker;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, RECT};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -183,11 +187,265 @@ pub fn shell_open(target: &str, args: Option<&str>) {
     }
 }
 
+/// Reads a Windows 10/11 App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`, e.g.
+/// `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`) and returns `(aumid, real_target_exe)`.
+pub fn read_app_exec_link(path: &str) -> Option<(String, String)> {
+    let lower = path.to_ascii_lowercase();
+    if !lower.contains("\\windowsapps\\") || !lower.ends_with(".exe") {
+        return None;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            hdevice: HANDLE,
+            dwiocontrolcode: u32,
+            lpinbuffer: *const std::ffi::c_void,
+            ninbuffersize: u32,
+            lpoutbuffer: *mut std::ffi::c_void,
+            noutbuffersize: u32,
+            lpbytesreturned: *mut u32,
+            lpoverlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+    let wide = to_wide(path);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .ok()?;
+        let mut buf = vec![0u8; 4096];
+        let mut bytes_returned: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(handle);
+        if ok == 0 || bytes_returned < 16 {
+            return None;
+        }
+        let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if tag != IO_REPARSE_TAG_APPEXECLINK {
+            return None;
+        }
+        // Payload starts at byte 12 (after 8-byte reparse header + 4-byte AppExecLink version):
+        // sequence of NUL-terminated UTF-16LE strings: [PackageId, EntryPoint(AUMID), TargetExe, AppType]
+        let payload = &buf[12..(bytes_returned as usize).min(buf.len())];
+        let u16s: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let strings: Vec<String> = u16s
+            .split(|&c| c == 0)
+            .map(|s| String::from_utf16_lossy(s).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if strings.len() >= 3 {
+            Some((strings[1].clone(), strings[2].clone()))
+        } else if strings.len() == 2 {
+            Some((strings[1].clone(), String::new()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Infers a Store package AUMID from a `Program Files\WindowsApps\<Pkg>_<ver>_<arch>__<pubId>\...`
+/// path or known alias (`wt.exe`) when `aumid` was not explicitly persisted in config.
+pub fn infer_windowsapps_aumid_from_path(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(fname) = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+    {
+        if fname.eq_ignore_ascii_case("wt.exe") {
+            return Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into());
+        }
+    }
+    const MARKER: &str = "\\program files\\windowsapps\\";
+    let pos = lower.find(MARKER)?;
+    let after = &trimmed[pos + MARKER.len()..];
+    let pkg_dir = after.split(['\\', '/']).next()?.trim();
+    let (left, pub_id) = pkg_dir.split_once("__")?;
+    let pkg_name = left.split('_').next()?.trim();
+    if pkg_name.is_empty() || pub_id.is_empty() {
+        return None;
+    }
+    Some(format!("{}_{}!App", pkg_name, pub_id))
+}
+
+/// If a pinned Squirrel/Electron app path (`...\app-1.0.9181\Discord.exe`) was replaced by an
+/// auto-update (`...\app-1.0.9182\Discord.exe`), locates the newest existing `app-*` sibling.
+pub fn resolve_moved_versioned_exe(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.exists() {
+        return None;
+    }
+    let exe_name = p.file_name()?.to_str()?;
+    let parent = p.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    if !parent_name.to_ascii_lowercase().starts_with("app-") {
+        return None;
+    }
+    let grandparent = parent.parent()?;
+    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(grandparent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| {
+            dir.is_dir()
+                && dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase().starts_with("app-"))
+                    .unwrap_or(false)
+        })
+        .map(|dir| dir.join(exe_name))
+        .filter(|cand| cand.exists())
+        .collect();
+    candidates.sort();
+    candidates
+        .pop()
+        .map(|c| c.to_string_lossy().into_owned())
+}
+
+/// Normalizes an app name or filename stem for fuzzy Start Menu matching
+/// (lowercases and keeps only Unicode alphanumeric characters, so `"CA PAM Client"` matches `"CAPAMClient"`).
+pub fn normalize_match_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Searches Windows Start Menu shortcut folders (`ProgramData` + `APPDATA`) for a `.lnk`
+/// matching `name` or `path`'s filename stem (space- & case-insensitive).
+pub fn find_start_menu_shortcut_for_app(name: &str, path: &str) -> Option<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let name_tok = normalize_match_token(name);
+    if name_tok.len() >= 2 {
+        targets.push(name_tok);
+    }
+    if let Some(stem) = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+    {
+        let stem_tok = normalize_match_token(stem);
+        if stem_tok.len() >= 2 && !targets.iter().any(|t| t == &stem_tok) {
+            targets.push(stem_tok);
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        roots.push(std::path::Path::new(&progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+
+    let mut stack: Vec<(std::path::PathBuf, usize)> = roots
+        .into_iter()
+        .filter(|r| r.is_dir())
+        .map(|r| (r, 0))
+        .collect();
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if depth < 4 {
+                    stack.push((p, depth + 1));
+                }
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let cand_tok = normalize_match_token(stem);
+                    if targets.iter().any(|t| t == &cand_tok) {
+                        return Some(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Attempts to heal a missing pinned app path (e.g. a deleted Desktop `.lnk` shortcut or an
+/// auto-updated Squirrel `app-*` executable) by locating the updated exe or Start Menu shortcut.
+pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String> {
+    let trimmed = missing_path.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || lower.starts_with("ms-settings:")
+        || lower.starts_with("shell:")
+        || std::path::Path::new(trimmed).exists()
+    {
+        return None;
+    }
+
+    if let Some(updated_exe) = resolve_moved_versioned_exe(trimmed) {
+        return Some(updated_exe);
+    }
+
+    if let Some(start_lnk) = find_start_menu_shortcut_for_app(name, trimmed) {
+        // Prefer resolving plain `.lnk` shortcuts directly to their target `.exe` (unless it's
+        // a Squirrel `Update.exe`, has custom args, or is a Shell/PIDL shortcut with empty target).
+        if let Some((target, args)) = resolve_shortcut_target(&start_lnk) {
+            let is_update_stub = std::path::Path::new(&target)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("update.exe"))
+                .unwrap_or(false);
+            if args.is_none() && !is_update_stub && std::path::Path::new(&target).exists() {
+                return Some(target);
+            }
+        }
+        return Some(start_lnk);
+    }
+
+    None
+}
+
 /// Launches a classic Win32 or packaged WindowsApps/UWP application reliably.
 /// When `aumid` is known and `path` points inside the ACL-protected `Program Files\WindowsApps`
 /// directory (or no longer exists after a Microsoft Store auto-update), launches via `shell:AppsFolder\<AUMID>`.
 pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
-    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
+    let inferred = aumid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| read_app_exec_link(path).map(|(id, _)| id))
+        .or_else(|| infer_windowsapps_aumid_from_path(path));
+
+    if let Some(id) = inferred {
         let lower = path.to_ascii_lowercase();
         let is_protected_windowsapps = lower.contains("\\program files\\windowsapps\\");
         let is_apps_folder = lower.starts_with("shell:appsfolder\\");
@@ -198,6 +456,10 @@ pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
             shell_open(&apps_uri, None);
             return;
         }
+    }
+    if let Some(updated) = resolve_moved_versioned_exe(path) {
+        shell_open(&updated, args);
+        return;
     }
     shell_open(path, args);
 }

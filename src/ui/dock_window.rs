@@ -10,10 +10,13 @@ use crate::platform::drag_drop::{
 use crate::platform::monitors::monitor_at_point;
 use crate::platform::recycle_bin::{empty_recycle_bin, move_paths_to_trash, open_recycle_bin};
 use crate::platform::search_index::SearchIndex;
-use crate::platform::system_info::set_launch_at_startup;
+use crate::platform::system_info::{
+    is_launch_at_startup_fast, optimize_existing_startup_async, set_launch_at_startup,
+};
 use crate::platform::taskbar::{
-    ensure_taskbar_hidden, hide_windows_taskbar, restore_windows_taskbar, toggle_windows_taskbar,
-    AppBarEdge, AppBarReservation,
+    ensure_taskbar_hidden, hide_windows_taskbar, restore_windows_taskbar,
+    set_preserve_taskbar_on_exit, should_preserve_taskbar_during_session_end,
+    should_preserve_taskbar_on_exit, toggle_windows_taskbar, AppBarEdge, AppBarReservation,
 };
 use crate::platform::tray_bridge::{
     activate_tray_item, force_quit_tray_item, invoke_tray_icon, quit_tray_item,
@@ -46,8 +49,9 @@ use crate::ui::zoom_animator::WindowZoomAnimator;
 use crate::ui::{UiCommand, WM_MACDOCK_COMMAND};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -59,20 +63,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint,
-    EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE,
-    SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
-    WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WindowFromPoint, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_FRAME: usize = 1;
 const TIMER_POLL: usize = 2;
+const TIMER_STARTUP_GUARD: usize = 3;
 const HOTKEY_TOGGLE_TASKBAR: i32 = 9001;
 const HOTKEY_SPOTLIGHT: i32 = 9002;
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn primary_button_down() -> bool {
     unsafe {
@@ -121,10 +127,17 @@ pub struct DockApp {
     input_hwnd_hidden: bool,
     recent_dock_minimized: Option<(isize, Instant)>,
     calmed_windows: Vec<isize>,
+    startup_guard_until: Instant,
 }
 
 impl DockApp {
-    pub fn create(config: DockConfig) -> windows::core::Result<Box<Self>> {
+    pub fn create(mut config: DockConfig) -> windows::core::Result<Box<Self>> {
+        if !config.launch_at_startup && is_launch_at_startup_fast() {
+            config.launch_at_startup = true;
+            let _ = save_config(&config);
+        }
+        optimize_existing_startup_async(config.launch_at_startup);
+
         let gpu = Rc::new(GpuContext::new()?);
         let state = DockState::new(config);
         let drag_queue: DragEventQueue = Arc::new(Mutex::new(Vec::new()));
@@ -132,6 +145,10 @@ impl DockApp {
 
         let cls = to_wide("MacDockMainWindowClass");
         unsafe {
+            let tc_msg = RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()));
+            if tc_msg != 0 {
+                WM_TASKBAR_CREATED.store(tc_msg, Ordering::SeqCst);
+            }
             let hinst = GetModuleHandleW(None)?;
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(dock_wnd_proc),
@@ -275,6 +292,7 @@ impl DockApp {
                 input_hwnd_hidden: false,
                 recent_dock_minimized: None,
                 calmed_windows: Vec::new(),
+                startup_guard_until: Instant::now() + Duration::from_secs(12),
             });
 
             let ptr = &mut *app as *mut DockApp as isize;
@@ -291,6 +309,7 @@ impl DockApp {
 
             let _ = SetTimer(input_hwnd, TIMER_FRAME, 8, None);
             let _ = SetTimer(input_hwnd, TIMER_POLL, 200, None);
+            let _ = SetTimer(input_hwnd, TIMER_STARTUP_GUARD, 50, None);
 
             app.tick_frame();
             Ok(app)
@@ -601,18 +620,24 @@ impl DockApp {
                 }
                 DockSlotItem::PinnedApp { app, windows, .. } => {
                     let fb = windows.first().map(|w| w.hwnd);
-                    let key = format!(
-                        "app:{}|sq:{}|dk:{}",
-                        app.path.to_ascii_lowercase(),
-                        squircle as u8,
-                        dark as u8
-                    );
+                    let eff_aumid = app
+                        .aumid
+                        .as_deref()
+                        .or_else(|| windows.iter().find_map(|w| w.aumid.as_deref()));
                     let icon = self.state.icon_cache.get_or_load_app(
                         &app.path,
-                        app.aumid.as_deref(),
+                        eff_aumid,
                         fb,
                         squircle,
                         dark,
+                    );
+                    let key = format!(
+                        "app:{}|a:{}|fb:{}|sq:{}|dk:{}",
+                        app.path.to_ascii_lowercase(),
+                        eff_aumid.unwrap_or("").to_ascii_lowercase(),
+                        fb.is_some() as u8,
+                        squircle as u8,
+                        dark as u8
                     );
                     specs.push(SlotVisualSpec {
                         key,
@@ -623,20 +648,21 @@ impl DockApp {
                         icon: Some(icon),
                     });
                 }
-                DockSlotItem::RunningApp { name, exe_path, aumid, windows, .. } => {
+                DockSlotItem::RunningApp { app_key, name, exe_path, aumid, windows, .. } => {
                     let fb = windows.first().map(|w| w.hwnd);
-                    let key = format!(
-                        "app:{}|sq:{}|dk:{}",
-                        exe_path.to_ascii_lowercase(),
-                        squircle as u8,
-                        dark as u8
-                    );
                     let icon = self.state.icon_cache.get_or_load_app(
                         exe_path,
                         aumid.as_deref(),
                         fb,
                         squircle,
                         dark,
+                    );
+                    let key = format!(
+                        "run:{}|a:{}|sq:{}|dk:{}",
+                        app_key,
+                        aumid.as_deref().unwrap_or("").to_ascii_lowercase(),
+                        squircle as u8,
+                        dark as u8
                     );
                     specs.push(SlotVisualSpec {
                         key,
@@ -1451,10 +1477,16 @@ impl DockApp {
         let dark = self.state.dark_mode;
         let squircle = self.state.config.macos_squircle_icons;
         match self.state.slots.get(hidx).cloned() {
-            Some(DockSlotItem::PinnedApp { pinned_index, app, .. }) => {
+            Some(DockSlotItem::PinnedApp { pinned_index, app, windows, .. }) => {
+                let eff_aumid = app
+                    .aumid
+                    .as_deref()
+                    .or_else(|| windows.iter().find_map(|w| w.aumid.as_deref()));
                 let icon_key = format!(
-                    "app:{}|sq:{}|dk:{}",
+                    "app:{}|a:{}|fb:{}|sq:{}|dk:{}",
                     app.path.to_ascii_lowercase(),
+                    eff_aumid.unwrap_or("").to_ascii_lowercase(),
+                    !windows.is_empty() as u8,
                     squircle as u8,
                     dark as u8
                 );
@@ -1473,10 +1505,11 @@ impl DockApp {
                     will_remove: false,
                 });
             }
-            Some(DockSlotItem::RunningApp { name, exe_path, aumid, .. }) => {
+            Some(DockSlotItem::RunningApp { app_key, name, exe_path, aumid, .. }) => {
                 let icon_key = format!(
-                    "app:{}|sq:{}|dk:{}",
-                    exe_path.to_ascii_lowercase(),
+                    "run:{}|a:{}|sq:{}|dk:{}",
+                    app_key,
+                    aumid.as_deref().unwrap_or("").to_ascii_lowercase(),
                     squircle as u8,
                     dark as u8
                 );
@@ -2687,6 +2720,7 @@ impl DockApp {
                 }
                 UiCommand::OpenMenuBarDropdown { .. } => {}
                 UiCommand::RestoreTaskbarAndQuit => {
+                    set_preserve_taskbar_on_exit(false);
                     restore_windows_taskbar();
                     unsafe {
                         PostQuitMessage(0);
@@ -2934,6 +2968,7 @@ impl Drop for DockApp {
             let _ = UnregisterHotKey(self.input_hwnd, HOTKEY_SPOTLIGHT);
             let _ = KillTimer(self.input_hwnd, TIMER_FRAME);
             let _ = KillTimer(self.input_hwnd, TIMER_POLL);
+            let _ = KillTimer(self.input_hwnd, TIMER_STARTUP_GUARD);
             if !self.input_hwnd.0.is_null() {
                 SetWindowLongPtrW(self.input_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.input_hwnd);
@@ -2943,7 +2978,9 @@ impl Drop for DockApp {
                 let _ = DestroyWindow(self.visual_hwnd);
             }
         }
-        restore_windows_taskbar();
+        if !should_preserve_taskbar_on_exit() {
+            restore_windows_taskbar();
+        }
     }
 }
 
@@ -3166,6 +3203,14 @@ unsafe extern "system" fn dock_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockApp;
     if !ptr.is_null() {
         let app = &mut *ptr;
+        let tc_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if tc_msg != 0 && msg == tc_msg {
+            if app.state.config.hide_windows_taskbar {
+                hide_windows_taskbar();
+            }
+            app.sync_dock_appbar();
+            return LRESULT(0);
+        }
         match msg {
             WM_SETCURSOR => {
                 let cursor_id = if app.state.hovered_divider || app.state.resize_drag.is_some() {
@@ -3186,6 +3231,13 @@ unsafe extern "system" fn dock_wnd_proc(
                     app.tick_frame();
                 } else if wparam.0 == TIMER_POLL {
                     app.tick_poll();
+                } else if wparam.0 == TIMER_STARTUP_GUARD {
+                    if app.state.config.hide_windows_taskbar {
+                        ensure_taskbar_hidden();
+                    }
+                    if Instant::now() >= app.startup_guard_until {
+                        let _ = KillTimer(app.input_hwnd, TIMER_STARTUP_GUARD);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -3251,10 +3303,39 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.set_high_fps(true);
                 return LRESULT(0);
             }
-            WM_QUERYENDSESSION | WM_ENDSESSION | WM_CLOSE => {
+            WM_QUERYENDSESSION => {
+                // Keep Windows Taskbar auto-hidden across reboot/shutdown when MacDock auto-starts
+                // so the native taskbar does not flash on next logon. Do NOT quit here because
+                // the user may still cancel Windows shutdown.
+                let preserve = should_preserve_taskbar_during_session_end(
+                    app.state.config.hide_windows_taskbar,
+                    app.state.config.launch_at_startup || is_launch_at_startup_fast(),
+                );
+                set_preserve_taskbar_on_exit(preserve);
+                return LRESULT(1);
+            }
+            WM_ENDSESSION => {
+                if wparam.0 == 0 {
+                    // Shutdown/restart was cancelled — resume normal safety behavior.
+                    set_preserve_taskbar_on_exit(false);
+                    return LRESULT(0);
+                }
+                let preserve = should_preserve_taskbar_during_session_end(
+                    app.state.config.hide_windows_taskbar,
+                    app.state.config.launch_at_startup || is_launch_at_startup_fast(),
+                );
+                set_preserve_taskbar_on_exit(preserve);
+                if !preserve {
+                    restore_windows_taskbar();
+                }
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                set_preserve_taskbar_on_exit(false);
                 restore_windows_taskbar();
                 PostQuitMessage(0);
-                return LRESULT(1);
+                return LRESULT(0);
             }
             _ => {}
         }
@@ -3264,6 +3345,8 @@ unsafe extern "system" fn dock_wnd_proc(
 
 /// Resolves plain `.lnk` shortcuts (without custom arguments and not Squirrel `Update.exe`)
 /// directly to their target `.exe` path so pinned icons match running windows cleanly.
+/// If a Desktop `.lnk` cannot be unwrapped (e.g. Shell/Riot PIDL shortcut or custom args),
+/// prefers a permanent Start Menu `.lnk` copy when available so cleaning up the Desktop never breaks the Dock!
 fn resolve_pin_candidate(raw_path: String) -> (String, String) {
     let fallback_name = friendly_app_name(&raw_path, "App");
     if let Some((target, args)) = resolve_shortcut_target(&raw_path) {
@@ -3275,6 +3358,14 @@ fn resolve_pin_candidate(raw_path: String) -> (String, String) {
         if args.is_none() && !is_update_stub && Path::new(&target).exists() {
             let name = friendly_app_name(&target, &fallback_name);
             return (name, target);
+        }
+    }
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.ends_with(".lnk") && lower.contains("\\desktop\\") {
+        if let Some(start_lnk) =
+            crate::platform::find_start_menu_shortcut_for_app(&fallback_name, &raw_path)
+        {
+            return (fallback_name, start_lnk);
         }
     }
     (fallback_name, raw_path)

@@ -2,8 +2,11 @@ use super::macos_icons::{
     frame_in_macos_squircle, macos_control_center_icon, macos_spotlight_icon, macos_trash_icon,
     macos_tray_icon, windows_start_icon,
 };
-use super::{from_wide_slice, to_wide};
-use std::collections::HashMap;
+use super::{
+    from_wide_slice, infer_windowsapps_aumid_from_path, read_app_exec_link,
+    resolve_moved_versioned_exe, to_wide,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, S_OK, WPARAM};
@@ -17,7 +20,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{
     ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
     SHDefExtractIconW, SHGetFileInfoW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SIIGBF_ICONONLY,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, GCLP_HICON, HICON, ICON_BIG,
@@ -34,12 +37,14 @@ pub struct IconImage {
 
 pub struct IconCache {
     cache: HashMap<String, IconImage>,
+    fallback_keys: HashSet<String>,
 }
 
 impl IconCache {
     pub fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            fallback_keys: HashSet::new(),
         }
     }
 
@@ -55,8 +60,8 @@ impl IconCache {
         self.get_or_load_app(path, None, fallback_hwnd, macos_squircle, dark_mode)
     }
 
-    /// Loads an app icon with full UWP/MSIX `shell:AppsFolder\<AUMID>` fallback so pinned
-    /// WindowsApps (Terminal, Calculator, Notepad, Photos, etc.) keep crisp icons even after closing or updating.
+    /// Loads an app icon with full UWP/MSIX `shell:AppsFolder\<AUMID>`, App Execution Alias (`wt.exe`),
+    /// Squirrel auto-update path, and live `HWND` fallback so pinned/running apps never lose their icon.
     pub fn get_or_load_app(
         &mut self,
         path: &str,
@@ -80,11 +85,16 @@ impl IconCache {
             ),
         };
         if let Some(img) = self.cache.get(&key) {
-            return img.clone();
+            // If we previously cached a fallback squircle while closed and now have a live window HWND,
+            // retry extraction immediately so the real icon replaces the placeholder!
+            if !(self.fallback_keys.contains(&key) && fallback_hwnd.is_some()) {
+                return img.clone();
+            }
         }
 
-        let raw = extract_best_app_icon(path, aumid, fallback_hwnd)
-            .unwrap_or_else(|| generate_fallback_squircle_icon(path));
+        let extracted = extract_best_app_icon(path, aumid, fallback_hwnd);
+        let is_fallback = extracted.is_none();
+        let raw = extracted.unwrap_or_else(|| generate_fallback_squircle_icon(path));
         let polished = trim_and_normalize_icon(&raw, 160);
 
         let final_img = if macos_squircle {
@@ -93,6 +103,11 @@ impl IconCache {
             polished
         };
 
+        if is_fallback {
+            self.fallback_keys.insert(key.clone());
+        } else {
+            self.fallback_keys.remove(&key);
+        }
         self.cache.insert(key, final_img.clone());
         final_img
     }
@@ -190,30 +205,42 @@ pub fn extract_icon_for_path(path: &str, fallback_hwnd: Option<isize>) -> Option
     extract_best_windows_icon(path, fallback_hwnd).map(|raw| trim_and_normalize_icon(&raw, 128))
 }
 
+pub fn extract_icon_for_app(
+    path: &str,
+    aumid: Option<&str>,
+    fallback_hwnd: Option<isize>,
+) -> Option<IconImage> {
+    extract_best_app_icon(path, aumid, fallback_hwnd).map(|raw| trim_and_normalize_icon(&raw, 128))
+}
+
 fn expand_windows_env_vars(raw: &str) -> String {
-    let mut out = raw.trim().trim_matches('"').to_string();
-    for var in [
-        "SystemRoot",
-        "WINDIR",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "USERPROFILE",
-    ] {
-        let token = format!("%{}%", var);
-        if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
-            if let Ok(val) = std::env::var(var) {
-                // Case-insensitive replace
-                let lower_out = out.to_ascii_lowercase();
-                let lower_tok = token.to_ascii_lowercase();
-                if let Some(pos) = lower_out.find(&lower_tok) {
-                    out.replace_range(pos..pos + token.len(), &val);
+    let trimmed = raw.trim().trim_matches('"');
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
                 }
             }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
         }
     }
-    out
+    out.push_str(rest);
+    out.replace('/', "\\")
 }
 
 /// Resolves a `.lnk` shortcut into `(Option<(icon_file_path, icon_index)>, Option<target_exe_path>)`.
@@ -257,22 +284,23 @@ fn resolve_lnk_shortcut(lnk_path: &str) -> Option<(Option<(String, i32)>, Option
 }
 
 fn extract_from_resource_file(path: &str, icon_index: i32) -> Option<IconImage> {
-    if let Some(img) = extract_program_resource_icon_at(path, icon_index, 256) {
-        if !is_shell_boxed_tiny_icon(&img) {
-            return Some(img);
+    let mut boxed_fallback: Option<IconImage> = None;
+    for candidate in [
+        extract_program_resource_icon_at(path, icon_index, 256),
+        extract_program_resource_icon_at(path, icon_index, 64),
+        extract_pe_large_icon_at(path, icon_index),
+    ] {
+        if let Some(img) = candidate {
+            if !is_shell_boxed_tiny_icon(&img) {
+                return Some(img);
+            }
+            if boxed_fallback.is_none() {
+                boxed_fallback = Some(img);
+            }
         }
     }
-    if let Some(img) = extract_program_resource_icon_at(path, icon_index, 64) {
-        if !is_shell_boxed_tiny_icon(&img) {
-            return Some(img);
-        }
-    }
-    if let Some(img) = extract_pe_large_icon_at(path, icon_index) {
-        if !is_shell_boxed_tiny_icon(&img) {
-            return Some(img);
-        }
-    }
-    None
+    boxed_fallback
+        .map(|img| strip_shell_box_frame(&img).unwrap_or(img))
 }
 
 fn extract_best_app_icon(
@@ -280,16 +308,55 @@ fn extract_best_app_icon(
     aumid: Option<&str>,
     fallback_hwnd: Option<isize>,
 ) -> Option<IconImage> {
-    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = path.to_ascii_lowercase();
+    let effective_path = resolve_moved_versioned_exe(path).unwrap_or_else(|| path.to_string());
+    let lower = effective_path.to_ascii_lowercase();
+
+    // For generic Windows host executables (`mmc.exe`, `rundll32.exe`) or protected-process placeholders,
+    // prefer the live window's own icon (`WM_GETICON` / `GCLP_HICON`) first (e.g. Device Manager, Sound, Services).
+    let fname = Path::new(&effective_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if effective_path.is_empty()
+        || lower.starts_with("hwnd-pid:")
+        || matches!(fname.as_str(), "mmc.exe" | "rundll32.exe")
+    {
+        if let Some(hwnd) = fallback_hwnd {
+            if let Some(img) = extract_icon_from_hwnd(hwnd) {
+                return Some(img);
+            }
+        }
+    }
+
+    // Resolve 0-byte WindowsApps App Execution Aliases (e.g. `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`)
+    // directly to their official `(AUMID, real_target_exe)` so they NEVER turn into blank colored squircles!
+    let exec_link = read_app_exec_link(&effective_path);
+    let alias_exe = exec_link
+        .as_ref()
+        .map(|(_, exe)| exe.as_str())
+        .filter(|s| !s.is_empty() && Path::new(s).exists());
+    let resolved_aumid = aumid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| exec_link.as_ref().map(|(id, _)| id.clone()))
+        .or_else(|| infer_windowsapps_aumid_from_path(&effective_path));
+
+    if let Some(target_exe) = alias_exe {
+        if let Some(img) = extract_from_resource_file(target_exe, 0) {
+            return Some(img);
+        }
+    }
+
+    let mut aumid_boxed_fallback: Option<IconImage> = None;
+    if let Some(ref id) = resolved_aumid {
         let is_uri = lower.starts_with("ms-settings:") || lower.starts_with("shell:");
-        let exists_on_disk = !is_uri && Path::new(path).exists();
-        // If exe exists on disk, prefer its unplated PE resource first (matches running Dock icon);
-        // otherwise (ACL-protected WindowsApps or post-Store-update missing version path), use Shell AppsFolder AUMID!
+        let exists_on_disk = !is_uri && Path::new(&effective_path).exists();
         if exists_on_disk
             && (lower.ends_with(".exe") || lower.ends_with(".ico") || lower.ends_with(".dll"))
         {
-            if let Some(img) = extract_from_resource_file(path, 0) {
+            if let Some(img) = extract_from_resource_file(&effective_path, 0) {
                 return Some(img);
             }
         }
@@ -298,9 +365,11 @@ fn extract_best_app_icon(
             if !is_shell_boxed_tiny_icon(&img) {
                 return Some(img);
             }
+            aumid_boxed_fallback = Some(strip_shell_box_frame(&img).unwrap_or(img));
         }
     }
-    extract_best_windows_icon(path, fallback_hwnd)
+
+    extract_best_windows_icon(&effective_path, fallback_hwnd).or(aumid_boxed_fallback)
 }
 
 fn extract_best_windows_icon(path: &str, fallback_hwnd: Option<isize>) -> Option<IconImage> {
@@ -374,15 +443,20 @@ fn extract_best_windows_icon(path: &str, fallback_hwnd: Option<isize>) -> Option
         }
     }
 
-    // 4. Fallback: ExtractIconExW & SHGetFileInfoW (native unboxed 32/48px icons!)
+    // 4. Fallback: ExtractIconExW & SHGetFileInfoW (NEVER discard a real icon to fall back to a blank squircle!)
+    let mut legacy_boxed: Option<IconImage> = None;
     if let Some(img) = extract_pe_large_icon_at(path, 0) {
         if !is_shell_boxed_tiny_icon(&img) {
             return Some(img);
         }
+        legacy_boxed = Some(img);
     }
     if let Some(img) = extract_shgetfileinfo_icon(path) {
         if !is_shell_boxed_tiny_icon(&img) {
             return Some(img);
+        }
+        if legacy_boxed.is_none() {
+            legacy_boxed = Some(img);
         }
     }
 
@@ -392,6 +466,9 @@ fn extract_best_windows_icon(path: &str, fallback_hwnd: Option<isize>) -> Option
             return Some(unboxed);
         }
         return Some(si);
+    }
+    if let Some(img) = legacy_boxed {
+        return Some(strip_shell_box_frame(&img).unwrap_or(img));
     }
 
     None
@@ -419,7 +496,8 @@ fn extract_program_resource_icon_at(path: &str, icon_index: i32, size: u32) -> O
     }
 }
 
-/// Shell item icon extractor: `IShellItemImageFactory::GetImage(256x256, SIIGBF_ICONONLY)`.
+/// Shell item icon extractor: `IShellItemImageFactory::GetImage(256x256, SIIGBF_ICONONLY)`
+/// with automatic `SIIGBF_BIGGERSIZEOK` fallback for Store/UWP/shortcut items that reject `SIIGBF_ICONONLY`.
 pub fn extract_shell_parsing_icon(parsing_name: &str, size: i32) -> Option<IconImage> {
     let wide = to_wide(parsing_name);
     unsafe {
@@ -427,6 +505,7 @@ pub fn extract_shell_parsing_icon(parsing_name: &str, size: i32) -> Option<IconI
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let hbm = factory
             .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY)
+            .or_else(|_| factory.GetImage(SIZE { cx: size, cy: size }, SIIGBF_BIGGERSIZEOK))
             .ok()?;
         let res = hbitmap_to_premul_bgra(hbm, None);
         let _ = DeleteObject(hbm);

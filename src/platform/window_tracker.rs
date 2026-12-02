@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
-use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -16,6 +16,9 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow,
+};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -56,6 +59,7 @@ pub fn friendly_app_name(exe_path: &str, fallback_title: &str) -> String {
         .unwrap_or("");
     match stem.to_ascii_lowercase().as_str() {
         "explorer" => "Explorer".into(),
+        "control" => "Control Panel".into(),
         "chrome" => "Google Chrome".into(),
         "msedge" => "Microsoft Edge".into(),
         "firefox" => "Firefox".into(),
@@ -66,6 +70,19 @@ pub fn friendly_app_name(exe_path: &str, fallback_title: &str) -> String {
         "cmd" => "Command Prompt".into(),
         "notepad" => "Notepad".into(),
         "taskmgr" => "Task Manager".into(),
+        "regedit" => "Registry Editor".into(),
+        "msconfig" => "System Configuration".into(),
+        "resmon" => "Resource Monitor".into(),
+        "perfmon" => "Performance Monitor".into(),
+        "dxdiag" => "DirectX Diagnostic".into(),
+        "mstsc" => "Remote Desktop".into(),
+        "mmc" | "rundll32" | "msiexec" => {
+            if !fallback_title.trim().is_empty() {
+                fallback_title.trim().to_string()
+            } else {
+                stem.to_uppercase()
+            }
+        }
         "mspaint" => "Paint".into(),
         "calculatorapp" | "calc" => "Calculator".into(),
         "snippingtool" => "Snipping Tool".into(),
@@ -229,6 +246,74 @@ fn resolve_uwp_child_pid(host_hwnd: HWND, host_pid: u32) -> Option<u32> {
     ctx.found_pid
 }
 
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+fn get_window_aumid(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let val = store.GetValue(&PKEY_APPUSERMODEL_ID).ok()?;
+        let s = val.to_string();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+/// Detects Windows Control Panel windows hosted inside `explorer.exe` (`CabinetWClass`)
+/// so Control Panel gets its own dedicated Dock icon instead of being swallowed by File Explorer.
+pub fn is_control_panel_window(
+    exe_path: &str,
+    class_name: &str,
+    window_aumid: Option<&str>,
+    title: &str,
+) -> bool {
+    let fname = Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !fname.eq_ignore_ascii_case("explorer.exe") {
+        return false;
+    }
+    if let Some(id) = window_aumid {
+        if id.eq_ignore_ascii_case("Microsoft.Windows.ControlPanel") {
+            return true;
+        }
+    }
+    if !class_name.eq_ignore_ascii_case("CabinetWClass") {
+        return false;
+    }
+    let tl = title.trim().to_ascii_lowercase();
+    matches!(
+        tl.as_str(),
+        "control panel"
+            | "all control panel items"
+            | "bảng điều khiển"
+            | "tất cả các mục trong bảng điều khiển"
+            | "programs and features"
+            | "chương trình và tính năng"
+            | "uninstall or change a program"
+            | "network connections"
+            | "kết nối mạng"
+            | "power options"
+            | "tùy chọn nguồn"
+            | "hardware and sound"
+            | "system and security"
+            | "user accounts"
+            | "clock and region"
+            | "ease of access"
+            | "appearance and personalization"
+            | "devices and printers"
+            | "windows tools"
+            | "administrative tools"
+    )
+}
+
 fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
     unsafe {
         if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
@@ -243,16 +328,12 @@ fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
             return false;
         }
 
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
             return false;
         }
         if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
-            return false;
-        }
-
-        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
-        if !owner.0.is_null() && (ex_style & WS_EX_APPWINDOW.0) == 0 {
             return false;
         }
 
@@ -272,14 +353,29 @@ fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
             return false;
         }
 
-        // Check root owner isn't a hidden tool window
-        let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
-        if root_owner != hwnd && !root_owner.0.is_null() && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        let title = get_window_title(hwnd);
+        if title.is_empty() && !IsIconic(hwnd).as_bool() {
             return false;
         }
 
-        let title = get_window_title(hwnd);
-        if title.is_empty() && !IsIconic(hwnd).as_bool() {
+        // Windows Taskbar ownership rule:
+        // - If owned by a VISIBLE window (e.g. Find/Save As modal dialog), skip unless WS_EX_APPWINDOW.
+        // - If owned by an INVISIBLE stub window (Control Panel `.cpl` / `rundll32` / Delphi / MFC / WinForms apps),
+        //   allow it on the Dock when it has a real title bar (`WS_CAPTION`) and non-empty title!
+        const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            if IsWindowVisible(owner).as_bool() || (style & WS_CAPTION_MASK) != WS_CAPTION_MASK {
+                return false;
+            }
+        }
+
+        let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+        if root_owner != hwnd
+            && !root_owner.0.is_null()
+            && IsWindowVisible(root_owner).as_bool()
+            && (ex_style & WS_EX_APPWINDOW.0) == 0
+        {
             return false;
         }
 
@@ -309,13 +405,17 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
 
+        let title = get_window_title(hwnd);
+        let cls = get_window_class(hwnd);
+        let window_aumid = get_window_aumid(hwnd);
+
         let mut exe_path = ctx
             .pid_exe_cache
             .entry(pid)
             .or_insert_with(|| query_process_exe_path(pid).unwrap_or_default())
             .clone();
 
-        // Unwrap UWP ApplicationFrameHost -> actual app process
+        // Unwrap UWP ApplicationFrameHost -> actual app process (or keep via window AUMID if suspended/minimized)
         if exe_path.to_ascii_lowercase().ends_with("applicationframehost.exe") {
             if let Some(real_pid) = resolve_uwp_child_pid(hwnd, pid) {
                 pid = real_pid;
@@ -324,31 +424,56 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
                     .entry(real_pid)
                     .or_insert_with(|| query_process_exe_path(real_pid).unwrap_or_default())
                     .clone();
+            } else if let Some(ref waumid) = window_aumid {
+                if !title.is_empty() {
+                    exe_path = format!("shell:AppsFolder\\{}", waumid);
+                } else {
+                    return BOOL(1);
+                }
             } else {
-                // Suspended/empty UWP frame shell — skip
+                // Suspended/empty UWP frame shell without AUMID — skip
                 return BOOL(1);
             }
         }
 
-        if exe_path.is_empty() {
-            return BOOL(1);
-        }
-
-        let aumid = ctx
+        let proc_aumid = ctx
             .pid_aumid_cache
             .entry(pid)
             .or_insert_with(|| query_process_aumid(pid))
             .clone();
+        let mut aumid = window_aumid.clone().or(proc_aumid);
 
-        let title = get_window_title(hwnd);
+        // Separate Windows Control Panel (hosted inside explorer.exe) into its own Control Panel icon!
+        let (app_key, app_name) = if is_control_panel_window(&exe_path, &cls, aumid.as_deref(), &title) {
+            exe_path = r"C:\Windows\System32\control.exe".to_string();
+            aumid = Some("Microsoft.Windows.ControlPanel".to_string());
+            (normalize_app_key(&exe_path), "Control Panel".to_string())
+        } else if exe_path.is_empty() {
+            if title.is_empty() {
+                return BOOL(1);
+            }
+            (format!("hwnd-pid:{}", pid), title.clone())
+        } else {
+            let fname_lower = Path::new(&exe_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Separate distinct Control Panel dialogs / MMC snap-ins hosted by rundll32.exe / mmc.exe
+            if matches!(fname_lower.as_str(), "rundll32.exe" | "mmc.exe") && !title.is_empty() {
+                let key = format!("{}::{}", normalize_app_key(&exe_path), title.to_ascii_lowercase());
+                (key, title.clone())
+            } else {
+                (normalize_app_key(&exe_path), friendly_app_name(&exe_path, &title))
+            }
+        };
+
         let is_minimized = IsIconic(hwnd).as_bool();
         let rect = if is_minimized {
             RectI::default()
         } else {
             get_extended_window_rect(hwnd)
         };
-        let app_key = normalize_app_key(&exe_path);
-        let app_name = friendly_app_name(&exe_path, &title);
 
         ctx.out.push(TrackedWindow {
             hwnd: hwnd.0 as isize,

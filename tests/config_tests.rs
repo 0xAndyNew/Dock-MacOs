@@ -4,7 +4,7 @@ use macdock::config::{
     ThemeMode,
 };
 use macdock::platform::window_tracker::TrackedWindow;
-use macdock::platform::RectI;
+use macdock::platform::{heal_missing_pinned_path, normalize_match_token, RectI};
 use macdock::state::dock_state::{
     aumid_from_pinned, build_pinned_app_from_running, pinned_app_candidate_stems, DockSlotItem,
     DockState,
@@ -168,4 +168,56 @@ fn pin_running_apps_dedup_and_windowsapps_aumid_matching() {
     });
     assert!(matched_pinned, "Calculator should attach to its pinned slot via AUMID");
     assert!(!leaked_running, "Calculator must not appear duplicated in RunningApp zone");
+}
+
+#[test]
+fn pinned_path_healing_and_token_matching() {
+    // Space/punctuation-insensitive matching (handles "CA PAM Client" <-> "CAPAMClient" and Vietnamese)
+    assert_eq!(
+        normalize_match_token("CA PAM Client"),
+        normalize_match_token("CAPAMClient")
+    );
+    assert_eq!(
+        normalize_match_token("Liên Minh Huyền Thoại"),
+        normalize_match_token("liên minh huyền thoại")
+    );
+    assert_eq!(
+        normalize_match_token("Riot-Client_2"),
+        normalize_match_token("Riot Client 2")
+    );
+
+    // Special URIs must never be rewritten
+    assert_eq!(
+        heal_missing_pinned_path("Settings", "ms-settings:"),
+        None
+    );
+    assert_eq!(
+        heal_missing_pinned_path(
+            "Calculator",
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ),
+        None
+    );
+
+    // Squirrel/Electron app-* version bump healing
+    let tmp_root = std::env::temp_dir().join("macdock_heal_squirrel_test");
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let new_dir = tmp_root.join("app-2.0.5");
+    std::fs::create_dir_all(&new_dir).expect("create temp squirrel dir");
+    let new_exe = new_dir.join("SampleApp.exe");
+    std::fs::write(&new_exe, b"stub").expect("write stub exe");
+
+    let old_exe = tmp_root.join("app-1.9.0").join("SampleApp.exe");
+    let healed = heal_missing_pinned_path("SampleApp", &old_exe.to_string_lossy());
+    assert_eq!(
+        healed.as_deref(),
+        Some(new_exe.to_string_lossy().as_ref())
+    );
+    // Existing path returns None (already healthy)
+    assert_eq!(
+        heal_missing_pinned_path("SampleApp", &new_exe.to_string_lossy()),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
