@@ -13,7 +13,7 @@
 
 Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github.com/0xAndyNew/Doc-MacOs/releases/latest)**:
 
-1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.9.0`).
+1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.0`).
 2. Nhấn đúp để cài đặt (tự cài vào `%LOCALAPPDATA%\Programs\MacDock`, tạo shortcut Desktop / Start Menu, tùy chọn tự khởi động cùng Windows và hỗ trợ gỡ cài đặt chuẩn trong *Settings → Apps*).
 3. Không cần cài thêm Visual C++ Redistributable hay runtime ngoài.
 
@@ -30,7 +30,9 @@ Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github
 - **Phóng đại 0 độ trễ (120–240Hz)**: Cập nhật trực tiếp node GPU `SpriteVisual` mà không vẽ lại khung hình trên CPU, giữ phản hồi tức thời theo từng chuyển động chuột.
 - **Hiệu ứng thu phóng Genie chuẩn macOS (GPU Composition Engine)**:
   - Cắt cửa sổ ở độ phân giải gốc thành các dải siêu mịn **3px (lên tới 400 dải GPU)** chạy bằng `ExpressionAnimation` + `ScalarKeyFrameAnimation` trực tiếp trên luồng Compositor của Windows DWM — không răng cưa, không giật khựng.
-  - Thu nhỏ cửa sổ gọn thẳng vào biểu tượng ứng dụng tương ứng trên Dock, mở lại trồi mượt từ icon lên vị trí cũ.
+  - Hỗ trợ **xuyên đa màn hình**: cửa sổ mở trên màn hình phụ vẫn bay mượt vào/ra từ đúng icon trên thanh Dock.
+  - **Tùy chỉnh tốc độ thu/mở app** (`0.15s` Nhanh ↔ `0.80s` Chậm) trực tiếp trong Control Center, Settings hoặc menu chuột phải Dock.
+  - **Chấm xanh lá nổi bật** bên dưới biểu tượng các ứng dụng đang chạy.
 
 ### 3. Thay thế hoàn toàn Taskbar Windows 11
 - **Tự động ẩn hoàn toàn Taskbar Windows 11** (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd` trên đa màn hình) và **khôi phục nguyên trạng 100%** khi thoát, crash hoặc nhấn phím tắt khẩn cấp.

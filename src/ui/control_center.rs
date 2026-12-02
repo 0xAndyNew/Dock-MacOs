@@ -42,6 +42,7 @@ enum CcControl {
     PinAlwaysBtn,
     DockSizeSlider,
     MagScaleSlider,
+    GenieSpeedSlider,
     VolumeSlider,
     MuteButton,
     TrayApp(String),
@@ -71,6 +72,7 @@ pub struct ControlCenterPopup {
     auto_hide: AutoHideMode,
     icon_size: f32,
     mag_scale: f32,
+    genie_speed: f32,
     taskbar_hidden: bool,
     dpi_scale: f32,
     w_dips: f32,
@@ -81,6 +83,7 @@ pub struct ControlCenterPopup {
     vol_track: D2D_RECT_F,
     size_track: D2D_RECT_F,
     mag_track: D2D_RECT_F,
+    genie_track: D2D_RECT_F,
 }
 
 impl ControlCenterPopup {
@@ -147,16 +150,18 @@ impl ControlCenterPopup {
                 auto_hide: AutoHideMode::Never,
                 icon_size: 54.0,
                 mag_scale: 1.72,
+                genie_speed: 0.38,
                 taskbar_hidden: true,
                 dpi_scale: 1.0,
                 w_dips: 344.0,
-                h_dips: 500.0,
+                h_dips: 544.0,
                 visible: false,
                 dragging: None,
                 hits: Vec::new(),
                 vol_track: D2D_RECT_F::default(),
                 size_track: D2D_RECT_F::default(),
                 mag_track: D2D_RECT_F::default(),
+                genie_track: D2D_RECT_F::default(),
             });
             let ptr = &mut *popup as *mut ControlCenterPopup as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
@@ -190,6 +195,7 @@ impl ControlCenterPopup {
         self.auto_hide = cfg.auto_hide;
         self.icon_size = cfg.icon_size;
         self.mag_scale = cfg.magnification_scale;
+        self.genie_speed = cfg.genie_speed_secs;
         self.taskbar_hidden = cfg.hide_windows_taskbar;
         self.dpi_scale = (dpi as f32 / 96.0).max(1.0);
         self.dragging = None;
@@ -197,7 +203,7 @@ impl ControlCenterPopup {
 
         let tray_extra = if self.tray_items.is_empty() { 0.0 } else { 62.0 };
         self.w_dips = 344.0;
-        self.h_dips = 466.0 + tray_extra;
+        self.h_dips = 510.0 + tray_extra;
 
         let w_px = (self.w_dips * self.dpi_scale).ceil() as i32;
         let h_px = (self.h_dips * self.dpi_scale).ceil() as i32;
@@ -471,8 +477,8 @@ impl ControlCenterPopup {
             }
             y += 76.0;
 
-            // === 4. Live Dock Size & Magnification Sliders Card ===
-            let dock_card = D2D_RECT_F { left: 12.0, top: y, right: self.w_dips - 12.0, bottom: y + 96.0 };
+            // === 4. Live Dock Size, Magnification & Genie Speed Sliders Card ===
+            let dock_card = D2D_RECT_F { left: 12.0, top: y, right: self.w_dips - 12.0, bottom: y + 140.0 };
             if let Ok(b) = dc.CreateSolidColorBrush(&card_bg, None) {
                 dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dock_card, radiusX: 12.0, radiusY: 12.0 }, &b);
             }
@@ -493,7 +499,23 @@ impl ControlCenterPopup {
             self.mag_track = D2D_RECT_F { left: dock_card.left + 12.0, top: dock_card.top + 70.0, right: dock_card.right - 12.0, bottom: dock_card.top + 88.0 };
             draw_cc_slider(&dc, self.mag_track, (self.mag_scale - 1.0) / 1.4, accent);
             self.hits.push((CcControl::MagScaleSlider, self.mag_track));
-            y += 106.0;
+
+            // Genie Minimize/Restore Speed Slider (0.15s Fast .. 0.80s Slow)
+            if let Ok(fb) = dc.CreateSolidColorBrush(&fg, None) {
+                let speed_label = if self.genie_speed <= 0.25 {
+                    "Nhanh"
+                } else if self.genie_speed <= 0.46 {
+                    "Chuẩn"
+                } else {
+                    "Chậm"
+                };
+                let lw = to_wide(&format!("Tốc độ thu/mở app  ({:.2}s · {})", self.genie_speed, speed_label));
+                dc.DrawText(&lw[..lw.len().saturating_sub(1)], &self.title_fmt, &D2D_RECT_F { left: dock_card.left + 12.0, top: dock_card.top + 94.0, right: dock_card.right - 12.0, bottom: dock_card.top + 112.0 }, &fb, Default::default(), Default::default());
+            }
+            self.genie_track = D2D_RECT_F { left: dock_card.left + 12.0, top: dock_card.top + 114.0, right: dock_card.right - 12.0, bottom: dock_card.top + 132.0 };
+            draw_cc_slider(&dc, self.genie_track, (self.genie_speed - 0.15) / 0.65, rgba(0.18, 0.80, 0.34, 0.96));
+            self.hits.push((CcControl::GenieSpeedSlider, self.genie_track));
+            y += 150.0;
 
             // === 5. Sound / Master Volume Card ===
             let vol_card = D2D_RECT_F { left: 12.0, top: y, right: self.w_dips - 12.0, bottom: y + 66.0 };
@@ -604,6 +626,13 @@ impl ControlCenterPopup {
                 self.emit(UiCommand::SetMagnificationScale(sc));
                 self.render();
             }
+            CcControl::GenieSpeedSlider => {
+                let t = ((x_dips - self.genie_track.left) / (self.genie_track.right - self.genie_track.left).max(1.0)).clamp(0.0, 1.0);
+                let secs = ((0.15 + t * 0.65) * 50.0).round() / 50.0;
+                self.genie_speed = secs;
+                self.emit(UiCommand::SetGenieSpeed(secs));
+                self.render();
+            }
             _ => {}
         }
     }
@@ -614,7 +643,10 @@ impl ControlCenterPopup {
         for (ctrl, r) in self.hits.clone() {
             if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
                 match ctrl {
-                    CcControl::VolumeSlider | CcControl::DockSizeSlider | CcControl::MagScaleSlider => {
+                    CcControl::VolumeSlider
+                    | CcControl::DockSizeSlider
+                    | CcControl::MagScaleSlider
+                    | CcControl::GenieSpeedSlider => {
                         self.dragging = Some(ctrl.clone());
                         self.apply_slider(&ctrl, x);
                     }

@@ -69,7 +69,6 @@ const HANDOVER_FRAMES: u32 = 2;
 const SETTLE: Duration = Duration::from_millis(120);
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(750);
 const FLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_FLIGHT_SECONDS: f32 = 0.42;
 
 static CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -128,6 +127,7 @@ fn smoothstep(x: f32) -> f32 {
 pub struct GenieSnapshot {
     image: IconImage,
     window: RECT,
+    window_monitor: RECT,
     edge: DockPosition,
 }
 
@@ -266,6 +266,7 @@ struct ActiveFlight {
     root: ContainerVisual,
     turn: Turn,
     source: RECT,
+    window_monitor: RECT,
     genie: Genie,
     phase: Phase,
     restoring: bool,
@@ -329,7 +330,7 @@ impl WindowZoomAnimator {
         self.snapshots.retain(|h, _| valid_hwnds.contains(h));
     }
 
-    /// Starts Muelle's exact minimize Genie flight:
+    /// Starts Muelle's exact minimize Genie flight (works seamlessly across single AND multi-monitor!):
     /// 1. Shows a live `DwmRegisterThumbnail` stand-in right where the window is (0 flash!).
     /// 2. Spawns a worker thread to capture the FULL-RES window pixels cleanly without blocking UI.
     /// 3. Cuts into 3px GPU strips (up to 400) driven by DWM compositor `ExpressionAnimation`s.
@@ -342,16 +343,21 @@ impl WindowZoomAnimator {
         dock_screen_x: i32,
         dock_screen_y: i32,
         dock_icon_size_px: i32,
-        monitor_bounds: RectI,
+        window_monitor_bounds: RectI,
+        dock_monitor_bounds: RectI,
         edge: DockPosition,
         behind_hwnd: Option<HWND>,
+        seconds: f32,
     ) -> bool {
         self.flush_pending();
 
-        let screen = rect_from_i(monitor_bounds);
+        let seconds = seconds.clamp(0.15, 0.80);
+        let win_mon = rect_from_i(window_monitor_bounds);
+        let dock_mon = rect_from_i(dock_monitor_bounds);
         let from = rect_from_i(whole_rect);
         let frame = rect_from_i(visible_rect);
-        let visible = intersect(frame, screen);
+        // Clip strictly to the window's OWN monitor (fixes Monitor 2 / negative Y offsets!)
+        let visible = intersect(frame, win_mon);
         if is_empty(visible) {
             return false;
         }
@@ -359,7 +365,16 @@ impl WindowZoomAnimator {
             return false;
         };
 
-        let turn = Turn::new(edge, screen);
+        let half = (dock_icon_size_px / 2).max(16);
+        let dock_slot = RECT {
+            left: dock_screen_x - half,
+            top: dock_screen_y - half,
+            right: dock_screen_x + half,
+            bottom: dock_screen_y + half,
+        };
+        let (screen, turn, genie) =
+            resolve_multi_monitor_flight(win_mon, dock_mon, visible, dock_slot, edge, half);
+
         let Some(stand) = create_flight_window(screen) else {
             return false;
         };
@@ -376,18 +391,6 @@ impl WindowZoomAnimator {
             }
             return false;
         }
-
-        let half = (dock_icon_size_px / 2).max(16);
-        let slot = RECT {
-            left: dock_screen_x - half,
-            top: dock_screen_y - half,
-            right: dock_screen_x + half,
-            bottom: dock_screen_y + half,
-        };
-        let genie = Genie {
-            window: turn.edges(local_edges(visible, screen)),
-            slot: turn.edges(local_edges(slot, screen)),
-        };
         let _ = self.clip_at_slot(&root, &genie, turn);
 
         // Live DWM stand-in underneath the strip overlay, stacked strictly BEHIND the Dock!
@@ -465,13 +468,14 @@ impl WindowZoomAnimator {
         self.active = Some(ActiveFlight {
             hwnd,
             created_at: Instant::now(),
-            seconds: DEFAULT_FLIGHT_SECONDS,
+            seconds,
             overlay,
             stand: Some(stand),
             _target: target,
             root,
             turn,
             source: visible,
+            window_monitor: win_mon,
             genie,
             phase: Phase::Standing {
                 thumbnail,
@@ -485,9 +489,8 @@ impl WindowZoomAnimator {
         true
     }
 
-    /// Starts Muelle's exact restore Genie flight (reverse 3px GPU strips out of the Dock slot!).
-    /// Automatically restores the real window underneath right as the strips reach full size
-    /// and holds for `SETTLE` (120ms) so DWM composites underneath with 0 flash.
+    /// Starts Muelle's exact restore Genie flight (reverse 3px GPU strips out of the Dock slot,
+    /// seamlessly flying across monitors back to the window's original monitor & position!).
     #[allow(clippy::too_many_arguments)]
     pub fn start_restore(
         &mut self,
@@ -495,37 +498,38 @@ impl WindowZoomAnimator {
         dock_screen_x: i32,
         dock_screen_y: i32,
         dock_icon_size_px: i32,
-        monitor_bounds: RectI,
+        dock_monitor_bounds: RectI,
         edge: DockPosition,
         behind_hwnd: Option<HWND>,
+        seconds: f32,
     ) -> bool {
         self.flush_pending();
 
+        let seconds = seconds.clamp(0.15, 0.80);
         let Some(snapshot) = self.snapshots.get(&hwnd) else {
             return false;
         };
-        let screen = rect_from_i(monitor_bounds);
-        let source = intersect(snapshot.window, screen);
+        let win_mon = snapshot.window_monitor;
+        let dock_mon = rect_from_i(dock_monitor_bounds);
+        let source = intersect(snapshot.window, win_mon);
         if is_empty(source) || snapshot.edge != edge {
             return false;
         }
 
-        let turn = Turn::new(edge, screen);
-        let Some((overlay, target, root)) = self.create_overlay(screen) else {
-            return false;
-        };
-
         let half = (dock_icon_size_px / 2).max(16);
-        let slot = RECT {
+        let dock_slot = RECT {
             left: dock_screen_x - half,
             top: dock_screen_y - half,
             right: dock_screen_x + half,
             bottom: dock_screen_y + half,
         };
-        let genie = Genie {
-            window: turn.edges(local_edges(source, screen)),
-            slot: turn.edges(local_edges(slot, screen)),
+        let (screen, turn, genie) =
+            resolve_multi_monitor_flight(win_mon, dock_mon, source, dock_slot, edge, half);
+
+        let Some((overlay, target, root)) = self.create_overlay(screen) else {
+            return false;
         };
+
         let height = (genie.window.bottom - genie.window.top).max(1.0) as u32;
         let image = &snapshot.image;
         let size = (image.width as f32, image.height as f32);
@@ -535,10 +539,7 @@ impl WindowZoomAnimator {
             .and_then(|()| self.clip_at_slot(&root, &genie, turn))
             .and_then(|()| self.cut(&root, image, height))
             .and_then(|pieces| self.bind(&genie, &pieces, size, true))
-            .and_then(|drive| {
-                self.launch(&genie, &drive, true, DEFAULT_FLIGHT_SECONDS)
-                    .map(|()| drive)
-            });
+            .and_then(|drive| self.launch(&genie, &drive, true, seconds).map(|()| drive));
 
         let Ok(drive) = drive else {
             unsafe {
@@ -563,13 +564,14 @@ impl WindowZoomAnimator {
         self.active = Some(ActiveFlight {
             hwnd,
             created_at: Instant::now(),
-            seconds: DEFAULT_FLIGHT_SECONDS,
+            seconds,
             overlay,
             stand: None,
             _target: target,
             root,
             turn,
             source,
+            window_monitor: win_mon,
             genie,
             phase: Phase::Flying {
                 start: Instant::now(),
@@ -686,6 +688,7 @@ impl WindowZoomAnimator {
                     GenieSnapshot {
                         image,
                         window,
+                        window_monitor: flight.window_monitor,
                         edge: flight.turn.edge,
                     },
                 );
@@ -706,6 +709,7 @@ impl WindowZoomAnimator {
                     GenieSnapshot {
                         image,
                         window,
+                        window_monitor: flight.window_monitor,
                         edge: flight.turn.edge,
                     },
                 );
@@ -1001,6 +1005,80 @@ fn rect_from_i(r: RectI) -> RECT {
         right: r.right,
         bottom: r.bottom,
     }
+}
+
+fn union_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// Computes the overlay bounding box & Genie geometry across single or multiple monitors:
+/// - If the window is on another monitor (e.g. Monitor 2 while Dock is on Monitor 1),
+///   spans the union of both monitors so the window flies gracefully diagonally INTO/OUT OF the exact Dock icon!
+/// - If monitors are stacked vertically in reverse so the Dock lies above the window,
+///   falls back cleanly to the window's own monitor edge so the Genie always flows naturally.
+fn resolve_multi_monitor_flight(
+    win_mon: RECT,
+    dock_mon: RECT,
+    visible: RECT,
+    dock_slot: RECT,
+    edge: DockPosition,
+    half: i32,
+) -> (RECT, Turn, Genie) {
+    let screen = union_rect(win_mon, dock_mon);
+    let turn = Turn::new(edge, screen);
+    let genie = Genie {
+        window: turn.edges(local_edges(visible, screen)),
+        slot: turn.edges(local_edges(dock_slot, screen)),
+    };
+    if genie.slot.top > genie.window.top + 16.0 {
+        return (screen, turn, genie);
+    }
+
+    // Fallback when monitors are arranged in reverse along the Genie flow axis:
+    // animate smoothly into the matching edge of the window's own monitor.
+    let local_turn = Turn::new(edge, win_mon);
+    let fallback_slot = match edge {
+        DockPosition::Bottom => {
+            let cx = (win_mon.left + win_mon.right) / 2;
+            let cy = win_mon.bottom - half - 12;
+            RECT {
+                left: cx - half,
+                top: cy - half,
+                right: cx + half,
+                bottom: cy + half,
+            }
+        }
+        DockPosition::Left => {
+            let cx = win_mon.left + half + 12;
+            let cy = (win_mon.top + win_mon.bottom) / 2;
+            RECT {
+                left: cx - half,
+                top: cy - half,
+                right: cx + half,
+                bottom: cy + half,
+            }
+        }
+        DockPosition::Right => {
+            let cx = win_mon.right - half - 12;
+            let cy = (win_mon.top + win_mon.bottom) / 2;
+            RECT {
+                left: cx - half,
+                top: cy - half,
+                right: cx + half,
+                bottom: cy + half,
+            }
+        }
+    };
+    let local_genie = Genie {
+        window: local_turn.edges(local_edges(visible, win_mon)),
+        slot: local_turn.edges(local_edges(fallback_slot, win_mon)),
+    };
+    (win_mon, local_turn, local_genie)
 }
 
 fn intersect(a: RECT, b: RECT) -> RECT {

@@ -1295,6 +1295,7 @@ impl DockApp {
                         mon.bounds,
                         self.state.config.position,
                         Some(self.visual_hwnd),
+                        self.state.config.genie_speed_secs,
                     ) {
                         self.set_high_fps(true);
                         animated = true;
@@ -1707,6 +1708,35 @@ impl DockApp {
                 alt_destructive: false,
             }),
             ContextMenuEntry::Separator,
+            ContextMenuEntry::Header("Tốc độ thu/mở app (Genie)".into()),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Nhanh (0.22s)".into(),
+                alt_label: None,
+                command: UiCommand::SetGenieSpeed(0.22),
+                alt_command: None,
+                checked: (self.state.config.genie_speed_secs - 0.22).abs() < 0.04,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Chuẩn macOS (0.38s)".into(),
+                alt_label: None,
+                command: UiCommand::SetGenieSpeed(0.38),
+                alt_command: None,
+                checked: (self.state.config.genie_speed_secs - 0.38).abs() < 0.06,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Chậm mượt (0.60s)".into(),
+                alt_label: None,
+                command: UiCommand::SetGenieSpeed(0.60),
+                alt_command: None,
+                checked: (self.state.config.genie_speed_secs - 0.60).abs() < 0.08,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Separator,
             ContextMenuEntry::Item(ContextMenuItem {
                 label: "Dock Settings...".into(),
                 alt_label: None,
@@ -2063,6 +2093,10 @@ impl DockApp {
                     self.state.config.magnification_scale = sc.clamp(1.0, 2.5);
                     save_needed = true;
                 }
+                UiCommand::SetGenieSpeed(secs) => {
+                    self.state.config.genie_speed_secs = secs.clamp(0.15, 0.80);
+                    save_needed = true;
+                }
                 UiCommand::ToggleHideTaskbar => {
                     let hidden = toggle_windows_taskbar();
                     self.state.config.hide_windows_taskbar = hidden;
@@ -2176,6 +2210,14 @@ impl DockApp {
         self.slot_screen_center(idx)
     }
 
+    fn monitor_bounds_for_rect(&self, r: RectI) -> RectI {
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        monitor_at_point(&self.state.monitors, cx, cy)
+            .map(|m| m.bounds)
+            .unwrap_or_else(|| self.state.active_monitor().bounds)
+    }
+
     fn activate_or_toggle_app_windows(
         &mut self,
         slot_idx: usize,
@@ -2194,24 +2236,25 @@ impl DockApp {
 
         let all_minimized = live_hwnds.iter().all(|&h| is_window_minimized_live(h));
         let is_foreground = is_group_foreground_live(&live_hwnds);
+        let speed = self.state.config.genie_speed_secs;
 
         if all_minimized {
             let first_hwnd = live_hwnds[0];
             let mut animated = false;
             if self.state.config.window_zoom_animation {
                 let (dx, dy) = self.slot_screen_center(slot_idx);
-                let mon = self.state.active_monitor();
+                let dock_mon = self.state.active_monitor();
                 let icon_px = (self.state.config.icon_size * self.dpi_scale).round() as i32;
-                // Exact Muelle GPU Composition restore flight: 3px strips fly out of the Dock
-                // on DWM's compositor thread, reveal `first_hwnd` seamlessly underneath, then settle!
+                // Exact Muelle GPU Composition restore flight across single OR multiple monitors!
                 if self.zoom_animator.start_restore(
                     first_hwnd,
                     dx,
                     dy,
                     icon_px,
-                    mon.bounds,
+                    dock_mon.bounds,
                     self.state.config.position,
                     Some(self.visual_hwnd),
+                    speed,
                 ) {
                     self.set_high_fps(true);
                     animated = true;
@@ -2242,7 +2285,8 @@ impl DockApp {
                     if self.state.config.window_zoom_animation && !started_genie {
                         if let Some((whole, vis)) = rects {
                             let (dx, dy) = self.slot_screen_center(slot_idx);
-                            let mon = self.state.active_monitor();
+                            let dock_mon = self.state.active_monitor();
+                            let win_mon_bounds = self.monitor_bounds_for_rect(vis);
                             let icon_px =
                                 (self.state.config.icon_size * self.dpi_scale).round() as i32;
                             set_dwm_transitions_disabled(w.hwnd, true);
@@ -2253,9 +2297,11 @@ impl DockApp {
                                 dx,
                                 dy,
                                 icon_px,
-                                mon.bounds,
+                                win_mon_bounds,
+                                dock_mon.bounds,
                                 self.state.config.position,
                                 Some(self.visual_hwnd),
+                                speed,
                             ) {
                                 self.recent_dock_minimized = Some((w.hwnd, Instant::now()));
                                 self.set_high_fps(true);
@@ -2301,7 +2347,8 @@ impl DockApp {
                             .unwrap_or(self.state.slots.len().saturating_sub(2))
                     });
                     let (dx, dy) = self.slot_screen_center(target_slot);
-                    let mon = self.state.active_monitor();
+                    let dock_mon = self.state.active_monitor();
+                    let win_mon_bounds = self.monitor_bounds_for_rect(cached_rect);
                     let icon_px = (self.state.config.icon_size * self.dpi_scale).round() as i32;
                     set_dwm_transitions_disabled(hwnd_val, true);
                     if !self.zoom_animator.start_minimize(
@@ -2311,9 +2358,11 @@ impl DockApp {
                         dx,
                         dy,
                         icon_px,
-                        mon.bounds,
+                        win_mon_bounds,
+                        dock_mon.bounds,
                         self.state.config.position,
                         Some(self.visual_hwnd),
+                        self.state.config.genie_speed_secs,
                     ) {
                         set_dwm_transitions_disabled(hwnd_val, false);
                     }

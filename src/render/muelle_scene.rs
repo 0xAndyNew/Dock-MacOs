@@ -297,7 +297,7 @@ impl MuelleScene {
 
         let _ = children.InsertAtTop(&self.drop_halo);
 
-        let ind_size = (4.0 * scale).round();
+        let ind_size = (5.0 * scale).round();
         let dot_geom = c.CreateEllipseGeometry().ok();
         if let Some(dg) = &dot_geom {
             let _ = dg.SetCenter(v2(ind_size * 0.5, ind_size * 0.5));
@@ -497,7 +497,7 @@ impl MuelleScene {
         }
 
         // 2. Position every icon SpriteVisual, separator, running dot, and tooltip!
-        let ind_size = (4.0 * scale).round();
+        let ind_size = (5.0 * scale).round();
         let dragged_idx = drag_info.map(|d| d.0);
         let mut drop_halo_shown = false;
 

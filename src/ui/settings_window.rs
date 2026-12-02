@@ -30,6 +30,7 @@ enum SettingCtrl {
     IconSizeSlider,
     MagToggle,
     MagScaleSlider,
+    GenieSpeedSlider,
     PosBottom,
     PosLeft,
     PosRight,
@@ -75,6 +76,7 @@ pub struct SettingsWindow {
     hits: Vec<(SettingCtrl, D2D_RECT_F)>,
     icon_slider_rect: D2D_RECT_F,
     mag_slider_rect: D2D_RECT_F,
+    genie_slider_rect: D2D_RECT_F,
 }
 
 impl SettingsWindow {
@@ -134,12 +136,13 @@ impl SettingsWindow {
                 dark: true,
                 dpi_scale: 1.0,
                 w_dips: 500.0,
-                h_dips: 656.0,
+                h_dips: 696.0,
                 visible: false,
                 dragging_slider: None,
                 hits: Vec::new(),
                 icon_slider_rect: D2D_RECT_F::default(),
                 mag_slider_rect: D2D_RECT_F::default(),
+                genie_slider_rect: D2D_RECT_F::default(),
             });
             let ptr = &mut *win as *mut SettingsWindow as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
@@ -398,6 +401,25 @@ impl SettingsWindow {
             );
             y += row_h;
 
+            // 7c. Genie Minimize/Restore Speed Slider
+            let r = draw_row_bg(y);
+            draw_label(r, &format!("Genie Speed ({:.2}s)", self.cfg.genie_speed_secs));
+            self.genie_slider_rect = D2D_RECT_F {
+                left: r.right - 220.0,
+                top: r.top + 8.0,
+                right: r.right - 16.0,
+                bottom: r.bottom - 8.0,
+            };
+            draw_slider(
+                &dc,
+                self.genie_slider_rect,
+                (self.cfg.genie_speed_secs - 0.15) / 0.65,
+                green,
+            );
+            self.hits
+                .push((SettingCtrl::GenieSpeedSlider, self.genie_slider_rect));
+            y += row_h;
+
             // 8..14 Boolean Toggles
             let toggles = [
                 (SettingCtrl::ZoomAnimToggle, "Genie Minimize/Restore Animation", self.cfg.window_zoom_animation),
@@ -442,6 +464,15 @@ impl SettingsWindow {
                 self.emit(UiCommand::SetMagnificationScale(sc));
                 self.render();
             }
+            SettingCtrl::GenieSpeedSlider => {
+                let t = ((x_dips - self.genie_slider_rect.left)
+                    / (self.genie_slider_rect.right - self.genie_slider_rect.left).max(1.0))
+                .clamp(0.0, 1.0);
+                let secs = ((0.15 + t * 0.65) * 50.0).round() / 50.0;
+                self.cfg.genie_speed_secs = secs;
+                self.emit(UiCommand::SetGenieSpeed(secs));
+                self.render();
+            }
             _ => {}
         }
     }
@@ -457,7 +488,9 @@ impl SettingsWindow {
                         self.hide();
                         return;
                     }
-                    SettingCtrl::IconSizeSlider | SettingCtrl::MagScaleSlider => {
+                    SettingCtrl::IconSizeSlider
+                    | SettingCtrl::MagScaleSlider
+                    | SettingCtrl::GenieSpeedSlider => {
                         self.dragging_slider = Some(ctrl);
                         self.apply_slider(ctrl, x);
                         return;

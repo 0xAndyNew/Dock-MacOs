@@ -119,6 +119,10 @@ fn default_zero() -> u32 {
     0
 }
 
+fn default_genie_speed() -> f32 {
+    0.38
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockConfig {
@@ -163,6 +167,9 @@ pub struct DockConfig {
     pub animate_opening_apps: bool,
     /// Show Genie/Scale zoom animation when minimizing & restoring windows
     pub window_zoom_animation: bool,
+    /// Duration of the macOS Genie minimize/restore animation in seconds (0.15 .. 0.80)
+    #[serde(default = "default_genie_speed")]
+    pub genie_speed_secs: f32,
     /// Frame Windows app icons in consistent macOS Sequoia squircle style
     pub macos_squircle_icons: bool,
     /// Show indicator dots beneath open applications
@@ -202,6 +209,7 @@ impl Default for DockConfig {
             show_recent_apps: true,
             animate_opening_apps: true,
             window_zoom_animation: true,
+            genie_speed_secs: 0.38,
             macos_squircle_icons: false, // Keep authentic Windows icons, refined with auto-trim & soft shadow!
             show_running_indicators: true,
             launch_at_startup: false,
@@ -221,6 +229,7 @@ impl DockConfig {
         self.glass_opacity = self.glass_opacity.clamp(0.20, 0.95);
         self.auto_hide_delay_ms = self.auto_hide_delay_ms.min(1000);
         self.monitor_switch_delay_ms = self.monitor_switch_delay_ms.clamp(50, 1500);
+        self.genie_speed_secs = self.genie_speed_secs.clamp(0.15, 0.80);
     }
 }
 

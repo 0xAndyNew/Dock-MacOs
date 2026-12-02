@@ -113,9 +113,9 @@ impl MuellePalette {
                 color_rgba(255, 255, 255, 64)
             },
             indicator: if light {
-                color_rgba(0, 0, 0, 170)
+                color_rgba(36, 205, 65, 255)
             } else {
-                color_rgba(255, 255, 255, 215)
+                color_rgba(48, 219, 91, 255)
             },
         }
     }

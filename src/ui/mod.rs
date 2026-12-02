@@ -33,6 +33,7 @@ pub enum UiCommand {
     SetMultiMonitor(crate::config::MultiMonitorMode),
     SetIconSize(f32),
     SetMagnificationScale(f32),
+    SetGenieSpeed(f32),
     ToggleHideTaskbar,
     ToggleReserveWorkArea,
     ToggleMenuBar,
