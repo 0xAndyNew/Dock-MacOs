@@ -1,0 +1,36 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run automated tests
+        run: cargo test
+
+      - name: Build MacDock-Setup.exe
+        shell: pwsh
+        run: .\build-release.ps1
+
+      - name: Publish GitHub Release with MacDock-Setup.exe
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MacDock ${{ github.ref_name }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            MacDock-Setup.exe
