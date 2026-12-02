@@ -9,22 +9,24 @@ use crate::ui::{UiCommand, WM_MACDOCK_COMMAND};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
+    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostMessageW,
     RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_USERDATA, HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 struct TrayPopupEntry {
@@ -35,6 +37,7 @@ struct TrayPopupEntry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrayHit {
     App(usize),
+    CloseApp(usize),
     NativeOverflow,
 }
 
@@ -272,6 +275,11 @@ impl TrayPopup {
                 .get(idx)
                 .map(|e| e.item.name.clone())
                 .unwrap_or_else(|| format!("Khay hệ thống ({})", self.entries.len())),
+            Some(TrayHit::CloseApp(idx)) => self
+                .entries
+                .get(idx)
+                .map(|e| format!("Đóng {}", e.item.name))
+                .unwrap_or_else(|| "Đóng ứng dụng".to_string()),
             Some(TrayHit::NativeOverflow) => "Mở khay Windows gốc (Win+B)".to_string(),
             None => format!("Khay hệ thống ({})", self.entries.len()),
         };
@@ -406,7 +414,13 @@ impl TrayPopup {
                         bottom: y0 + cell,
                     };
 
-                    if self.hovered == Some(TrayHit::App(idx)) {
+                    let is_cell_hovered = matches!(
+                        self.hovered,
+                        Some(TrayHit::App(i)) | Some(TrayHit::CloseApp(i)) if i == idx
+                    );
+                    let is_close_hovered = self.hovered == Some(TrayHit::CloseApp(idx));
+
+                    if is_cell_hovered {
                         if let Ok(hb) = dc.CreateSolidColorBrush(&hover_bg, None) {
                             dc.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
@@ -436,6 +450,55 @@ impl TrayPopup {
                             None,
                             None,
                         );
+                    }
+
+                    // Quick-close `×` badge in top-right corner when hovering an app cell
+                    let close_sz = 15.0_f32;
+                    let close_r = D2D_RECT_F {
+                        left: cell_r.right - close_sz - 1.5,
+                        top: cell_r.top + 1.5,
+                        right: cell_r.right - 1.5,
+                        bottom: cell_r.top + 1.5 + close_sz,
+                    };
+                    if is_cell_hovered {
+                        let cx = (close_r.left + close_r.right) * 0.5;
+                        let cy = (close_r.top + close_r.bottom) * 0.5;
+                        let badge_bg = if is_close_hovered {
+                            rgba(0.92, 0.26, 0.24, 0.96)
+                        } else if self.dark {
+                            rgba(1.0, 1.0, 1.0, 0.22)
+                        } else {
+                            rgba(0.0, 0.0, 0.0, 0.28)
+                        };
+                        if let Ok(cb) = dc.CreateSolidColorBrush(&badge_bg, None) {
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: cy },
+                                    radiusX: close_sz * 0.5,
+                                    radiusY: close_sz * 0.5,
+                                },
+                                &cb,
+                            );
+                        }
+                        if let Ok(xb) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96), None) {
+                            let d = 3.1_f32;
+                            dc.DrawLine(
+                                D2D_POINT_2F { x: cx - d, y: cy - d },
+                                D2D_POINT_2F { x: cx + d, y: cy + d },
+                                &xb,
+                                1.4,
+                                None,
+                            );
+                            dc.DrawLine(
+                                D2D_POINT_2F { x: cx + d, y: cy - d },
+                                D2D_POINT_2F { x: cx - d, y: cy + d },
+                                &xb,
+                                1.4,
+                                None,
+                            );
+                        }
+                        // Push CloseApp hit BEFORE App hit so clicking `×` always wins
+                        self.hits.push((TrayHit::CloseApp(idx), close_r));
                     }
 
                     self.hits.push((TrayHit::App(idx), cell_r));
@@ -471,6 +534,14 @@ impl TrayPopup {
             .map(|(h, _)| *h);
 
         match hit {
+            Some(TrayHit::CloseApp(idx)) => {
+                if idx < self.entries.len() {
+                    let removed = self.entries.remove(idx);
+                    self.hovered = None;
+                    self.emit(UiCommand::QuitTrayApp(removed.item));
+                    self.render();
+                }
+            }
             Some(TrayHit::App(idx)) => {
                 if let Some(entry) = self.entries.get(idx) {
                     let item = entry.item.clone();
@@ -483,6 +554,36 @@ impl TrayPopup {
                 open_native_tray_overflow();
             }
             None => {}
+        }
+    }
+
+    fn on_right_click(&mut self, x_px: i32, y_px: i32) {
+        let x = x_px as f32 / self.dpi_scale;
+        let y = y_px as f32 / self.dpi_scale;
+        let hit = self
+            .hits
+            .iter()
+            .find(|(_, r)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+            .map(|(h, _)| *h);
+
+        let app_idx = match hit {
+            Some(TrayHit::App(idx)) | Some(TrayHit::CloseApp(idx)) => Some(idx),
+            _ => None,
+        };
+        if let Some(idx) = app_idx {
+            if let Some(entry) = self.entries.get(idx) {
+                let item = entry.item.clone();
+                let mut pt = POINT { x: x_px, y: y_px };
+                unsafe {
+                    let _ = ClientToScreen(self.hwnd, &mut pt);
+                }
+                self.hide();
+                self.emit(UiCommand::OpenTrayItemMenu {
+                    item,
+                    screen_x: pt.x,
+                    screen_y: pt.y,
+                });
+            }
         }
     }
 }
@@ -518,6 +619,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 popup.on_click(x, y);
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                popup.on_right_click(x, y);
                 return LRESULT(0);
             }
             WM_KEYDOWN => {

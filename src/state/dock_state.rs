@@ -9,7 +9,9 @@ use crate::platform::system_info::{query_system_status, SystemStatus};
 use crate::platform::window_tracker::{
     enumerate_app_windows, get_foreground_app_info, normalize_app_key, TrackedWindow,
 };
-use crate::platform::{is_windows_dark_mode, RectI};
+use crate::platform::{
+    extract_process_start_exe, is_windows_dark_mode, resolve_shortcut_target, RectI,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -42,6 +44,8 @@ pub enum DockSlotItem {
         folder_index: usize,
         folder: PinnedFolder,
     },
+    /// Optional Spotlight / PowerToys-style quick search icon on the Dock
+    Spotlight,
     /// Hidden & visible Windows background System Tray apps (`^` overflow icon right on the Dock!)
     SystemTray,
     /// Unified macOS Control Center & System Menu (replaces the Top Menu Bar right inside the Dock!)
@@ -60,6 +64,7 @@ impl DockSlotItem {
             DockSlotItem::RunningApp { name, .. } => Some(name.clone()),
             DockSlotItem::MinimizedWindow { window } => Some(window.title.clone()),
             DockSlotItem::FolderStack { folder, .. } => Some(folder.name.clone()),
+            DockSlotItem::Spotlight => Some("Tìm kiếm nhanh (Spotlight)".into()),
             DockSlotItem::SystemTray => Some("Khay ứng dụng chạy nền (^)".into()),
             DockSlotItem::ControlMenu => {
                 let st = unsafe { GetLocalTime() };
@@ -140,6 +145,8 @@ pub struct DockState {
     pub icon_cache: IconCache,
     pub thumbnail_cache: HashMap<isize, IconImage>,
     pub last_window_rects: HashMap<isize, RectI>,
+    /// Cache for resolved `.lnk` shortcut paths -> `Some((target_exe, optional_args))`
+    pub resolved_links: HashMap<String, Option<(String, Option<String>)>>,
 
     // Physics & animations
     pub hover_blend: Spring,
@@ -194,6 +201,7 @@ impl DockState {
             icon_cache: IconCache::new(),
             thumbnail_cache: HashMap::new(),
             last_window_rects: HashMap::new(),
+            resolved_links: HashMap::new(),
             hover_blend: Spring::macos_hover(0.0),
             visibility_slide: Spring::macos_slide(1.0),
             is_dock_hidden_target: false,
@@ -319,41 +327,127 @@ impl DockState {
                 slots.push(DockSlotItem::ExternalDragGap);
             }
             let key = normalize_app_key(&pinned.path);
-            let pinned_stem = Path::new(&pinned.path)
+            let pinned_file_name = Path::new(&pinned.path)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase());
 
+            // Resolve `.lnk` shortcut target once and cache it so pinned Desktop/Start Menu shortcuts
+            // always match their real running `.exe` (no duplicate icon in the middle RunningApps zone!).
+            let resolved_lnk: Option<(String, Option<String>)> = if key.ends_with(".lnk") {
+                self.resolved_links
+                    .entry(key.clone())
+                    .or_insert_with(|| resolve_shortcut_target(&pinned.path))
+                    .clone()
+            } else {
+                None
+            };
+
             let mut matched = by_app.remove(&key).unwrap_or_default();
+
+            // Try exact full-path match against resolved `.lnk` target
             if matched.is_empty() {
-                // Match known Windows launcher aliases (e.g. `ms-settings:` -> `systemsettings.exe`,
-                // `wt.exe` -> `windowsterminal.exe`) as well as same-filename exe matches!
+                if let Some((ref target_exe, _)) = resolved_lnk {
+                    let target_key = normalize_app_key(target_exe);
+                    matched = by_app.remove(&target_key).unwrap_or_default();
+                }
+            }
+
+            if matched.is_empty() {
+                // Build prioritized candidate executable filenames:
+                // 1) Squirrel/Electron `--processStart <app.exe>` (from `.lnk` args or `pinned.args`)
+                // 2) Resolved `.lnk` target filename (non-updater first)
+                // 3) Known Windows launcher aliases (`ms-settings:`, `wt.exe`, etc.)
+                // 4) Pinned file's own filename (or `<stem>.exe` for `.lnk` files)
                 let mut candidate_stems: Vec<String> = Vec::new();
+
+                if let Some((_, Some(ref lnk_args))) = resolved_lnk {
+                    if let Some(ps_exe) = extract_process_start_exe(lnk_args) {
+                        candidate_stems.push(ps_exe);
+                    }
+                }
+                if let Some(ref cfg_args) = pinned.args {
+                    if let Some(ps_exe) = extract_process_start_exe(cfg_args) {
+                        if !candidate_stems.iter().any(|c| c == &ps_exe) {
+                            candidate_stems.push(ps_exe);
+                        }
+                    }
+                }
+                if let Some((ref target_exe, _)) = resolved_lnk {
+                    if let Some(target_fname) = Path::new(target_exe)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                    {
+                        if target_fname != "update.exe"
+                            && !candidate_stems.iter().any(|c| c == &target_fname)
+                        {
+                            candidate_stems.push(target_fname);
+                        }
+                    }
+                }
                 if key.starts_with("ms-settings:") {
                     candidate_stems.push("systemsettings.exe".into());
                 }
-                if let Some(stem) = pinned_stem {
-                    if stem == "wt.exe" {
+                if let Some(fname) = pinned_file_name {
+                    if fname == "wt.exe" {
                         candidate_stems.push("windowsterminal.exe".into());
                     }
-                    candidate_stems.push(stem);
+                    if let Some(lnk_stem) = fname.strip_suffix(".lnk") {
+                        let as_exe = format!("{}.exe", lnk_stem);
+                        if !candidate_stems.iter().any(|c| c == &as_exe) {
+                            candidate_stems.push(as_exe);
+                        }
+                    } else if fname != "update.exe" && !candidate_stems.iter().any(|c| c == &fname) {
+                        candidate_stems.push(fname);
+                    }
                 }
 
                 for cand in &candidate_stems {
-                    let found_key = by_app
+                    let found_keys: Vec<String> = by_app
                         .keys()
-                        .find(|k| {
+                        .filter(|k| {
                             Path::new(k)
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .map(|s| s.eq_ignore_ascii_case(cand))
                                 .unwrap_or(false)
                         })
-                        .cloned();
-                    if let Some(fk) = found_key {
-                        matched = by_app.remove(&fk).unwrap_or_default();
+                        .cloned()
+                        .collect();
+                    if !found_keys.is_empty() {
+                        for fk in found_keys {
+                            if let Some(mut wins) = by_app.remove(&fk) {
+                                matched.append(&mut wins);
+                            }
+                        }
                         break;
                     }
+                }
+            }
+
+            // Final safe fallback for UWP / launcher-aliased apps whose display name matches exactly
+            // (e.g. pinned `Google Chrome.lnk` or UWP app shortcut matching running `Google Chrome`).
+            if matched.is_empty() {
+                let pinned_name_norm = pinned.name.trim().to_ascii_lowercase();
+                if pinned_name_norm.len() >= 3 {
+                    let found_key = by_app
+                        .iter()
+                        .find(|(_, wins)| {
+                            wins.first()
+                                .map(|w| w.app_name.trim().to_ascii_lowercase() == pinned_name_norm)
+                                .unwrap_or(false)
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(fk) = found_key {
+                        matched = by_app.remove(&fk).unwrap_or_default();
+                    }
+                }
+            }
+
+            if !matched.is_empty() {
+                if let Some(b) = self.bounces.get_mut(&key) {
+                    b.request_stop();
                 }
             }
 
@@ -411,6 +505,11 @@ impl DockState {
                 folder_index: idx,
                 folder: folder.clone(),
             });
+        }
+
+        // 3b+. Optional Spotlight magnifying glass icon right on the Dock
+        if self.config.show_spotlight_dock_icon {
+            slots.push(DockSlotItem::Spotlight);
         }
 
         // 3c. Background System Tray Overflow button (`^` for NVIDIA, Garena, EVKey, IDM, FxSound, UniKey...)

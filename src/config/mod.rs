@@ -115,6 +115,100 @@ pub struct PinnedFolder {
     pub view_style: StackViewStyle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotlightHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    /// Win32 Virtual-Key code (e.g. `0x20` for Space, `0x46` for 'F', `0x70` for F1)
+    pub vk_code: u32,
+}
+
+impl Default for SpotlightHotkey {
+    fn default() -> Self {
+        Self::alt_space()
+    }
+}
+
+impl SpotlightHotkey {
+    pub const fn alt_space() -> Self {
+        Self {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            win: false,
+            vk_code: 0x20, // VK_SPACE
+        }
+    }
+
+    pub const fn ctrl_space() -> Self {
+        Self {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk_code: 0x20,
+        }
+    }
+
+    pub const fn ctrl_alt_space() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            vk_code: 0x20,
+        }
+    }
+
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.win
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".into());
+        }
+        if self.alt {
+            parts.push("Alt".into());
+        }
+        if self.shift {
+            parts.push("Shift".into());
+        }
+        if self.win {
+            parts.push("Win".into());
+        }
+        parts.push(vk_code_display_name(self.vk_code));
+        parts.join(" + ")
+    }
+}
+
+pub fn vk_code_display_name(vk: u32) -> String {
+    match vk {
+        0x20 => "Space".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x08 => "Backspace".into(),
+        0xC0 => "`".into(),
+        0xBD => "-".into(),
+        0xBB => "=".into(),
+        0xDB => "[".into(),
+        0xDD => "]".into(),
+        0xDC => "\\".into(),
+        0xBA => ";".into(),
+        0xDE => "'".into(),
+        0xBC => ",".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        other => format!("Key(0x{:02X})", other),
+    }
+}
+
 fn default_zero() -> u32 {
     0
 }
@@ -171,6 +265,21 @@ pub struct DockConfig {
     /// Show dedicated System Tray overflow button (`^`) on the Dock for background apps (NVIDIA, IDM, EVKey, Zalo...)
     #[serde(default = "default_true")]
     pub show_system_tray: bool,
+    /// Enable Spotlight / PowerToys-style global search launcher
+    #[serde(default = "default_true")]
+    pub spotlight_enabled: bool,
+    /// Configurable global shortcut to open Spotlight (default: Alt + Space)
+    #[serde(default)]
+    pub spotlight_hotkey: SpotlightHotkey,
+    /// Include full-Windows file & folder index in Spotlight search results
+    #[serde(default = "default_true")]
+    pub spotlight_search_files: bool,
+    /// Show optional Spotlight magnifying glass icon directly on the Dock
+    #[serde(default = "default_true")]
+    pub show_spotlight_dock_icon: bool,
+    /// Optional extra folders or drive roots to prioritize in Spotlight file indexing
+    #[serde(default)]
+    pub spotlight_extra_folders: Vec<String>,
     /// Show running unpinned apps in a separate middle section
     pub show_recent_apps: bool,
     /// Show bounce animation when launching applications
@@ -218,6 +327,11 @@ impl Default for DockConfig {
             show_minimized_windows: false, // Minimize into the app's own Dock icon (clean macOS style!)
             show_window_count_badge: true, // Show window count badge on app icons
             show_system_tray: true,        // Show `^` System Tray icon on Dock for background tray apps
+            spotlight_enabled: true,
+            spotlight_hotkey: SpotlightHotkey::alt_space(),
+            spotlight_search_files: true,
+            show_spotlight_dock_icon: true,
+            spotlight_extra_folders: Vec::new(),
             show_recent_apps: true,
             animate_opening_apps: true,
             window_zoom_animation: true,

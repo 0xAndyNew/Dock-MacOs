@@ -1,6 +1,6 @@
 use super::macos_icons::{
-    frame_in_macos_squircle, macos_control_center_icon, macos_trash_icon, macos_tray_icon,
-    windows_start_icon,
+    frame_in_macos_squircle, macos_control_center_icon, macos_spotlight_icon, macos_trash_icon,
+    macos_tray_icon, windows_start_icon,
 };
 use super::{from_wide_slice, to_wide};
 use std::collections::HashMap;
@@ -123,6 +123,20 @@ impl IconCache {
             return img.clone();
         }
         let img = macos_tray_icon(dark_mode);
+        self.cache.insert(key.to_string(), img.clone());
+        img
+    }
+
+    pub fn get_spotlight_icon(&mut self, dark_mode: bool) -> IconImage {
+        let key = if dark_mode {
+            "__macos_spotlight_dark__"
+        } else {
+            "__macos_spotlight_light__"
+        };
+        if let Some(img) = self.cache.get(key) {
+            return img.clone();
+        }
+        let img = macos_spotlight_icon(dark_mode);
         self.cache.insert(key.to_string(), img.clone());
         img
     }

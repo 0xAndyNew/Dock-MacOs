@@ -693,3 +693,80 @@ pub fn macos_tray_icon(dark_mode: bool) -> IconImage {
         premul_bgra: bgra,
     }
 }
+
+
+/// Crisp macOS squircle Spotlight Search magnifying-glass icon for the Dock.
+pub fn macos_spotlight_icon(dark_mode: bool) -> IconImage {
+    let size = ICON_SZ;
+    let mut bgra = vec![0u8; (size * size * 4) as usize];
+    let half = size as f32 * 0.5;
+    let rad = half * 0.88;
+
+    let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let abx = bx - ax;
+        let aby = by - ay;
+        let denom = (abx * abx + aby * aby).max(1e-6);
+        let t = (((px - ax) * abx + (py - ay) * aby) / denom).clamp(0.0, 1.0);
+        let cx = ax + abx * t;
+        let cy = ay + aby * t;
+        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+    };
+
+    for y in 0..size {
+        let fy = y as f32 + 0.5;
+        let ny = (fy - half) / rad;
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let mask = squircle_mask(fx, fy, half, rad);
+            if mask <= 0.0 {
+                continue;
+            }
+            let nx = (fx - half) / rad;
+            let idx = ((y * size + x) * 4) as usize;
+            let vt = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+
+            // macOS vibrant sky-to-sapphire blue gradient squircle
+            let (r, g, b) = if dark_mode {
+                (0.08 + 0.04 * (1.0 - vt), 0.44 - 0.14 * vt, 0.96 - 0.16 * vt)
+            } else {
+                (0.16 + 0.10 * (1.0 - vt), 0.56 - 0.16 * vt, 0.99 - 0.12 * vt)
+            };
+            blend_premul(&mut bgra[idx..idx + 4], r, g, b, mask * 0.98);
+
+            // Subtle upper gloss sheen
+            if vt < 0.45 {
+                let gloss = (1.0 - vt / 0.45) * 0.20;
+                blend_premul(&mut bgra[idx..idx + 4], 1.0, 1.0, 1.0, gloss * mask);
+            }
+
+            // Specular rim
+            let inner = squircle_mask(fx, fy, half, rad - 1.8);
+            let rim = (mask - inner).clamp(0.0, 1.0);
+            if rim > 0.02 {
+                blend_premul(&mut bgra[idx..idx + 4], 1.0, 1.0, 1.0, rim * 0.42);
+            }
+
+            // Crisp white magnifying glass ring (centered slightly upper-left)
+            let cx = -0.09_f32;
+            let cy = -0.09_f32;
+            let ring_r = 0.30_f32;
+            let d_ring = (((nx - cx).powi(2) + (ny - cy).powi(2)).sqrt() - ring_r).abs();
+            let ring_a = ((0.068 - d_ring) * 38.0).clamp(0.0, 1.0);
+
+            // Handle extending toward lower-right
+            let d_handle = dist_seg(nx, ny, 0.13, 0.13, 0.41, 0.41);
+            let handle_a = ((0.075 - d_handle) * 38.0).clamp(0.0, 1.0);
+
+            let glyph_a = ring_a.max(handle_a);
+            if glyph_a > 0.0 {
+                blend_premul(&mut bgra[idx..idx + 4], 1.0, 1.0, 1.0, glyph_a * mask);
+            }
+        }
+    }
+
+    IconImage {
+        width: size,
+        height: size,
+        premul_bgra: bgra,
+    }
+}

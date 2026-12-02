@@ -9,12 +9,15 @@ use crate::platform::drag_drop::{
 };
 use crate::platform::monitors::monitor_at_point;
 use crate::platform::recycle_bin::{empty_recycle_bin, move_paths_to_trash, open_recycle_bin};
+use crate::platform::search_index::SearchIndex;
 use crate::platform::system_info::set_launch_at_startup;
 use crate::platform::taskbar::{
     ensure_taskbar_hidden, hide_windows_taskbar, restore_windows_taskbar, toggle_windows_taskbar,
     AppBarEdge, AppBarReservation,
 };
-use crate::platform::tray_bridge::{activate_tray_item, invoke_tray_icon};
+use crate::platform::tray_bridge::{
+    activate_tray_item, force_quit_tray_item, invoke_tray_icon, quit_tray_item,
+};
 use crate::platform::window_tracker::{
     any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
     friendly_app_name, get_window_flight_rects, hide_app_windows, is_group_foreground_live,
@@ -23,7 +26,8 @@ use crate::platform::window_tracker::{
     show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
-    open_file_with_app, open_start_menu_reliable, reveal_in_explorer, shell_open, to_wide, RectI,
+    copy_text_to_clipboard, open_file_with_app, open_start_menu_reliable, resolve_shortcut_target,
+    reveal_in_explorer, shell_open, to_wide, RectI,
 };
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
 use crate::render::GpuContext;
@@ -33,6 +37,7 @@ use crate::state::dock_state::{
 use crate::ui::context_menu::{ContextMenuEntry, ContextMenuItem, ContextMenuPopup};
 use crate::ui::control_center::ControlCenterPopup;
 use crate::ui::settings_window::SettingsWindow;
+use crate::ui::spotlight_window::SpotlightWindow;
 use crate::ui::stacks_popup::StacksPopup;
 use crate::ui::tray_popup::TrayPopup;
 use crate::ui::zoom_animator::WindowZoomAnimator;
@@ -47,8 +52,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent,
-    UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
@@ -65,6 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_FRAME: usize = 1;
 const TIMER_POLL: usize = 2;
 const HOTKEY_TOGGLE_TASKBAR: i32 = 9001;
+const HOTKEY_SPOTLIGHT: i32 = 9002;
 
 fn primary_button_down() -> bool {
     unsafe {
@@ -88,6 +94,9 @@ pub struct DockApp {
     context_menu: Box<ContextMenuPopup>,
     stacks_popup: Box<StacksPopup>,
     tray_popup: Box<TrayPopup>,
+    spotlight: Box<SpotlightWindow>,
+    search_index: Arc<SearchIndex>,
+    spotlight_hotkey_ok: bool,
     control_center: Box<ControlCenterPopup>,
     settings_win: Box<SettingsWindow>,
     zoom_animator: WindowZoomAnimator,
@@ -181,6 +190,19 @@ impl DockApp {
             let context_menu = ContextMenuPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let stacks_popup = StacksPopup::new(gpu.clone())?;
             let tray_popup = TrayPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
+            let search_index = SearchIndex::new();
+            search_index.ensure_indexed(
+                state.config.pinned_apps.clone(),
+                state.config.spotlight_extra_folders.clone(),
+                state.config.spotlight_search_files,
+                true,
+            );
+            let spotlight = SpotlightWindow::new(
+                gpu.clone(),
+                input_hwnd,
+                cmd_queue.clone(),
+                search_index.clone(),
+            )?;
             let control_center =
                 ControlCenterPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let settings_win = SettingsWindow::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
@@ -225,6 +247,9 @@ impl DockApp {
                 context_menu,
                 stacks_popup,
                 tray_popup,
+                spotlight,
+                search_index,
+                spotlight_hotkey_ok: false,
                 control_center,
                 settings_win,
                 zoom_animator,
@@ -256,6 +281,7 @@ impl DockApp {
             }
             app.sync_dock_appbar();
             app.sync_calmed_windows();
+            app.reregister_spotlight_hotkey();
 
             let _ = SetTimer(input_hwnd, TIMER_FRAME, 8, None);
             let _ = SetTimer(input_hwnd, TIMER_POLL, 200, None);
@@ -434,7 +460,89 @@ impl DockApp {
         self.context_menu.is_visible()
             || self.stacks_popup.is_visible()
             || self.tray_popup.is_visible()
+            || self.spotlight.is_visible()
             || self.control_center.is_visible()
+    }
+
+    fn reregister_spotlight_hotkey(&mut self) -> bool {
+        unsafe {
+            let _ = UnregisterHotKey(self.input_hwnd, HOTKEY_SPOTLIGHT);
+        }
+        if !self.state.config.spotlight_enabled {
+            self.spotlight_hotkey_ok = false;
+            self.settings_win.update_spotlight_status(
+                false,
+                self.search_index.indexed_count(),
+                self.search_index.is_indexing(),
+            );
+            return false;
+        }
+        let hk = self.state.config.spotlight_hotkey;
+        let mut mods = MOD_NOREPEAT.0;
+        if hk.ctrl {
+            mods |= MOD_CONTROL.0;
+        }
+        if hk.alt {
+            mods |= MOD_ALT.0;
+        }
+        if hk.shift {
+            mods |= MOD_SHIFT.0;
+        }
+        if hk.win {
+            mods |= MOD_WIN.0;
+        }
+        let ok = unsafe {
+            RegisterHotKey(
+                self.input_hwnd,
+                HOTKEY_SPOTLIGHT,
+                HOT_KEY_MODIFIERS(mods),
+                hk.vk_code,
+            )
+            .is_ok()
+        };
+        self.spotlight_hotkey_ok = ok;
+        self.settings_win.update_spotlight_status(
+            ok,
+            self.search_index.indexed_count(),
+            self.search_index.is_indexing(),
+        );
+        ok
+    }
+
+    fn toggle_spotlight(&mut self) {
+        if self.spotlight.is_visible() {
+            self.spotlight.hide();
+            return;
+        }
+        self.control_center.hide();
+        self.tray_popup.hide();
+        self.context_menu.hide();
+        self.stacks_popup.hide();
+
+        self.state.refresh_windows();
+        self.search_index.ensure_indexed(
+            self.state.config.pinned_apps.clone(),
+            self.state.config.spotlight_extra_folders.clone(),
+            self.state.config.spotlight_search_files,
+            false,
+        );
+
+        let mut pt = POINT::default();
+        let mon = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            monitor_at_point(&self.state.monitors, pt.x, pt.y)
+                .cloned()
+                .unwrap_or_else(|| self.state.active_monitor())
+        } else {
+            self.state.active_monitor()
+        };
+
+        self.spotlight.show(
+            self.state.windows.clone(),
+            self.state.config.spotlight_search_files,
+            mon.bounds,
+            mon.dpi,
+            self.state.dark_mode,
+        );
     }
 
     fn screen_to_visual_dips(&self, pt: POINT) -> (f32, f32) {
@@ -539,6 +647,27 @@ impl DockApp {
                         running: false,
                         badge_count: 0,
                         tooltip: Some(folder.name.clone()),
+                        icon: Some(icon),
+                    });
+                }
+                DockSlotItem::Spotlight => {
+                    let key = if dark {
+                        "macos:spotlight:dark"
+                    } else {
+                        "macos:spotlight:light"
+                    }
+                    .to_string();
+                    let icon = self.state.icon_cache.get_spotlight_icon(dark);
+                    let tt = format!(
+                        "Tìm kiếm Spotlight ({})",
+                        self.state.config.spotlight_hotkey.display_label()
+                    );
+                    specs.push(SlotVisualSpec {
+                        key,
+                        kind: SlotKind::Icon,
+                        running: false,
+                        badge_count: 0,
+                        tooltip: Some(tt),
                         icon: Some(icon),
                     });
                 }
@@ -1364,6 +1493,9 @@ impl DockApp {
                 }
                 self.pending_window_refresh = true;
             }
+            DockSlotItem::Spotlight => {
+                self.toggle_spotlight();
+            }
             DockSlotItem::SystemTray => {
                 if self.tray_popup.is_visible() {
                     self.tray_popup.hide();
@@ -1833,6 +1965,15 @@ impl DockApp {
                 destructive: false,
                 alt_destructive: false,
             }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Hiện icon kính lúp Spotlight trên Dock".into(),
+                alt_label: None,
+                command: UiCommand::ToggleSpotlightDockIcon,
+                alt_command: None,
+                checked: self.state.config.show_spotlight_dock_icon,
+                destructive: false,
+                alt_destructive: false,
+            }),
             ContextMenuEntry::Separator,
             ContextMenuEntry::Item(ContextMenuItem {
                 label: "Dock Settings...".into(),
@@ -2012,8 +2153,10 @@ impl DockApp {
                 }
             } else {
                 // Any dropped .exe / .lnk / file onto Dock body pins it cleanly!
-                let name = friendly_app_name(&p, "App");
-                let key = normalize_app_key(&p);
+                // Resolve plain `.lnk` shortcuts directly to their target `.exe` so they match
+                // running windows reliably (keeping `.lnk` for Squirrel `Update.exe` or custom args).
+                let (pin_name, pin_path) = resolve_pin_candidate(p);
+                let key = normalize_app_key(&pin_path);
                 if !self
                     .state
                     .config
@@ -2024,8 +2167,8 @@ impl DockApp {
                     self.state.config.pinned_apps.insert(
                         insert_at,
                         PinnedApp {
-                            name,
-                            path: p,
+                            name: pin_name,
+                            path: pin_path,
                             args: None,
                             aumid: None,
                         },
@@ -2086,8 +2229,8 @@ impl DockApp {
                 }
                 UiCommand::AddAppFromDialog => {
                     if let Some(p) = pick_app_to_pin(self.input_hwnd) {
-                        let name = friendly_app_name(&p, "App");
-                        let key = normalize_app_key(&p);
+                        let (pin_name, pin_path) = resolve_pin_candidate(p);
+                        let key = normalize_app_key(&pin_path);
                         if !self
                             .state
                             .config
@@ -2096,8 +2239,8 @@ impl DockApp {
                             .any(|a| normalize_app_key(&a.path) == key)
                         {
                             self.state.config.pinned_apps.push(PinnedApp {
-                                name,
-                                path: p,
+                                name: pin_name,
+                                path: pin_path,
                                 args: None,
                                 aumid: None,
                             });
@@ -2264,6 +2407,47 @@ impl DockApp {
                     self.state.rebuild_slots();
                     save_needed = true;
                 }
+                UiCommand::ToggleSpotlight => {
+                    self.toggle_spotlight();
+                }
+                UiCommand::SetSpotlightEnabled(enabled) => {
+                    self.state.config.spotlight_enabled = enabled;
+                    self.reregister_spotlight_hotkey();
+                    save_needed = true;
+                }
+                UiCommand::SetSpotlightHotkey(hk) => {
+                    self.state.config.spotlight_hotkey = hk;
+                    self.reregister_spotlight_hotkey();
+                    save_needed = true;
+                }
+                UiCommand::ToggleSpotlightSearchFiles => {
+                    self.state.config.spotlight_search_files =
+                        !self.state.config.spotlight_search_files;
+                    self.search_index.ensure_indexed(
+                        self.state.config.pinned_apps.clone(),
+                        self.state.config.spotlight_extra_folders.clone(),
+                        self.state.config.spotlight_search_files,
+                        true,
+                    );
+                    save_needed = true;
+                }
+                UiCommand::ToggleSpotlightDockIcon => {
+                    self.state.config.show_spotlight_dock_icon =
+                        !self.state.config.show_spotlight_dock_icon;
+                    self.state.rebuild_slots();
+                    save_needed = true;
+                }
+                UiCommand::RebuildSearchIndex => {
+                    self.search_index.ensure_indexed(
+                        self.state.config.pinned_apps.clone(),
+                        self.state.config.spotlight_extra_folders.clone(),
+                        self.state.config.spotlight_search_files,
+                        true,
+                    );
+                }
+                UiCommand::CopyToClipboard(text) => {
+                    let _ = copy_text_to_clipboard(&text);
+                }
                 UiCommand::ToggleBounceAnimation => {
                     self.state.config.animate_opening_apps = !self.state.config.animate_opening_apps;
                     save_needed = true;
@@ -2282,11 +2466,82 @@ impl DockApp {
                     let _ = activate_tray_item(&item);
                     self.pending_window_refresh = true;
                 }
+                UiCommand::QuitTrayApp(item) => {
+                    let _ = quit_tray_item(&item);
+                    self.pending_window_refresh = true;
+                }
+                UiCommand::ForceQuitTrayApp(item) => {
+                    let _ = force_quit_tray_item(&item);
+                    self.pending_window_refresh = true;
+                }
+                UiCommand::OpenTrayItemMenu {
+                    item,
+                    screen_x,
+                    screen_y,
+                } => {
+                    let mon = monitor_at_point(&self.state.monitors, screen_x, screen_y)
+                        .cloned()
+                        .unwrap_or_else(|| self.state.active_monitor());
+                    let mut entries = vec![
+                        ContextMenuEntry::Header(item.name.clone()),
+                        ContextMenuEntry::Item(ContextMenuItem {
+                            label: "Mở ứng dụng".into(),
+                            alt_label: None,
+                            command: UiCommand::ActivateTrayApp(item.clone()),
+                            alt_command: None,
+                            checked: false,
+                            destructive: false,
+                            alt_destructive: false,
+                        }),
+                    ];
+                    if !item.exe_path.is_empty() {
+                        entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                            label: "Mở thư mục chứa file".into(),
+                            alt_label: None,
+                            command: UiCommand::RevealInExplorer(item.exe_path.clone()),
+                            alt_command: None,
+                            checked: false,
+                            destructive: false,
+                            alt_destructive: false,
+                        }));
+                    }
+                    entries.push(ContextMenuEntry::Separator);
+                    entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                        label: "Đóng ứng dụng".into(),
+                        alt_label: Some("Buộc thoát (Force Quit)".into()),
+                        command: UiCommand::QuitTrayApp(item.clone()),
+                        alt_command: Some(UiCommand::ForceQuitTrayApp(item.clone())),
+                        checked: false,
+                        destructive: false,
+                        alt_destructive: true,
+                    }));
+                    entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                        label: "Buộc thoát".into(),
+                        alt_label: None,
+                        command: UiCommand::ForceQuitTrayApp(item),
+                        alt_command: None,
+                        checked: false,
+                        destructive: true,
+                        alt_destructive: true,
+                    }));
+                    self.context_menu.show(
+                        entries,
+                        screen_x,
+                        screen_y,
+                        mon.bounds,
+                        mon.dpi,
+                        self.state.dark_mode,
+                        false,
+                    );
+                }
                 UiCommand::OpenSettings => {
                     let mon = self.state.active_monitor();
                     self.settings_win.show(
                         self.state.config.clone(),
                         self.state.dark_mode,
+                        self.spotlight_hotkey_ok,
+                        self.search_index.indexed_count(),
+                        self.search_index.is_indexing(),
                         mon.bounds,
                         mon.dpi,
                     );
@@ -2565,6 +2820,7 @@ impl Drop for DockApp {
         self.appbar_dock.take();
         unsafe {
             let _ = UnregisterHotKey(self.input_hwnd, HOTKEY_TOGGLE_TASKBAR);
+            let _ = UnregisterHotKey(self.input_hwnd, HOTKEY_SPOTLIGHT);
             let _ = KillTimer(self.input_hwnd, TIMER_FRAME);
             let _ = KillTimer(self.input_hwnd, TIMER_POLL);
             if !self.input_hwnd.0.is_null() {
@@ -2860,6 +3116,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     let hidden = toggle_windows_taskbar();
                     app.state.config.hide_windows_taskbar = hidden;
                     return LRESULT(0);
+                } else if wparam.0 as i32 == HOTKEY_SPOTLIGHT {
+                    app.toggle_spotlight();
+                    return LRESULT(0);
                 }
             }
             WM_DISPLAYCHANGE => {
@@ -2881,4 +3140,22 @@ unsafe extern "system" fn dock_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Resolves plain `.lnk` shortcuts (without custom arguments and not Squirrel `Update.exe`)
+/// directly to their target `.exe` path so pinned icons match running windows cleanly.
+fn resolve_pin_candidate(raw_path: String) -> (String, String) {
+    let fallback_name = friendly_app_name(&raw_path, "App");
+    if let Some((target, args)) = resolve_shortcut_target(&raw_path) {
+        let is_update_stub = Path::new(&target)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("update.exe"))
+            .unwrap_or(false);
+        if args.is_none() && !is_update_stub && Path::new(&target).exists() {
+            let name = friendly_app_name(&target, &fallback_name);
+            return (name, target);
+        }
+    }
+    (fallback_name, raw_path)
 }

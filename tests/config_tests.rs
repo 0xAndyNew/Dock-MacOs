@@ -1,5 +1,7 @@
 use macdock::config::persistence::{load_config_from, save_config_to};
-use macdock::config::{AutoHideMode, DockConfig, DockPosition, MultiMonitorMode, ThemeMode};
+use macdock::config::{
+    AutoHideMode, DockConfig, DockPosition, MultiMonitorMode, SpotlightHotkey, ThemeMode,
+};
 
 #[test]
 fn config_roundtrip_and_clamping() {
@@ -11,6 +13,11 @@ fn config_roundtrip_and_clamping() {
     assert!(!cfg.show_minimized_windows);
     assert!(cfg.show_window_count_badge);
     assert!(cfg.show_system_tray);
+    assert!(cfg.spotlight_enabled);
+    assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::alt_space());
+    assert!(cfg.spotlight_search_files);
+    assert!(cfg.show_spotlight_dock_icon);
+
     cfg.icon_size = 68.0;
     cfg.magnification_scale = 2.05;
     cfg.position = DockPosition::Left;
@@ -21,6 +28,9 @@ fn config_roundtrip_and_clamping() {
     cfg.show_minimized_windows = true;
     cfg.show_window_count_badge = false;
     cfg.show_system_tray = false;
+    cfg.spotlight_hotkey = SpotlightHotkey::ctrl_space();
+    cfg.spotlight_search_files = false;
+    cfg.show_spotlight_dock_icon = false;
 
     save_config_to(&cfg_path, &cfg).expect("save_config_to failed");
     let loaded = load_config_from(&cfg_path);
@@ -35,6 +45,10 @@ fn config_roundtrip_and_clamping() {
     assert!(loaded.show_minimized_windows);
     assert!(!loaded.show_window_count_badge);
     assert!(!loaded.show_system_tray);
+    assert_eq!(loaded.spotlight_hotkey, SpotlightHotkey::ctrl_space());
+    assert_eq!(loaded.spotlight_hotkey.display_label(), "Ctrl + Space");
+    assert!(!loaded.spotlight_search_files);
+    assert!(!loaded.show_spotlight_dock_icon);
 
     // Verify out-of-range values clamp safely
     let mut wild = DockConfig::default();

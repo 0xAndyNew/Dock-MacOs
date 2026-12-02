@@ -3,6 +3,7 @@ pub mod control_center;
 pub mod dock_window;
 pub mod menubar_window;
 pub mod settings_window;
+pub mod spotlight_window;
 pub mod stacks_popup;
 pub mod tray_popup;
 pub mod zoom_animator;
@@ -41,12 +42,26 @@ pub enum UiCommand {
     ToggleMinimizedWindows,
     ToggleWindowCountBadge,
     ToggleSystemTray,
+    ToggleSpotlight,
+    SetSpotlightEnabled(bool),
+    SetSpotlightHotkey(crate::config::SpotlightHotkey),
+    ToggleSpotlightSearchFiles,
+    ToggleSpotlightDockIcon,
+    RebuildSearchIndex,
+    CopyToClipboard(String),
     ToggleBounceAnimation,
     ToggleWindowZoom,
     ToggleSquircleIcons,
     ToggleLaunchAtStartup,
     InvokeTrayIcon(String),
     ActivateTrayApp(crate::platform::tray_bridge::TrayAppItem),
+    QuitTrayApp(crate::platform::tray_bridge::TrayAppItem),
+    ForceQuitTrayApp(crate::platform::tray_bridge::TrayAppItem),
+    OpenTrayItemMenu {
+        item: crate::platform::tray_bridge::TrayAppItem,
+        screen_x: i32,
+        screen_y: i32,
+    },
     AddAppFromDialog,
     OpenSettings,
     OpenTrayPopup { screen_x: i32, screen_y: i32 },

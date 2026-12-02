@@ -4,6 +4,7 @@ pub mod icon_extractor;
 pub mod macos_icons;
 pub mod monitors;
 pub mod recycle_bin;
+pub mod search_index;
 pub mod system_info;
 pub mod taskbar;
 pub mod tray_bridge;
@@ -11,8 +12,13 @@ pub mod window_tracker;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, HGLOBAL};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
 };
@@ -20,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink, SLGP_RAWPATH};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, SetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
 };
@@ -238,4 +244,120 @@ pub fn open_start_menu_reliable(dock_hwnd: HWND) {
         std::thread::sleep(std::time::Duration::from_millis(15));
         send_key_chord(&[VK_LWIN]);
     });
+}
+
+
+/// Copies UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`).
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let wide = to_wide(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            return false;
+        };
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if OpenClipboard(HWND::default()).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(13, HANDLE(hmem.0)).is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Reads UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`), if present.
+pub fn read_text_from_clipboard() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let result = GetClipboardData(13).ok().and_then(|h| {
+            let ptr = GlobalLock(HGLOBAL(h.0));
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            let p16 = ptr as *const u16;
+            while len < 4096 && *p16.add(len) != 0 {
+                len += 1;
+            }
+            let txt = String::from_utf16_lossy(std::slice::from_raw_parts(p16, len));
+            let _ = GlobalUnlock(HGLOBAL(h.0));
+            Some(txt)
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Resolves a Windows `.lnk` shortcut to `(target_path, optional_arguments)`.
+/// Returns `None` if `path` is not a `.lnk` file or cannot be resolved (e.g. UWP-only shell links).
+pub fn resolve_shortcut_target(path: &str) -> Option<(String, Option<String>)> {
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    unsafe {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide_lnk = to_wide(path);
+        persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
+
+        let mut target_buf = [0u16; 1024];
+        let _ = link.GetPath(&mut target_buf, std::ptr::null_mut(), 0);
+        let mut target = from_wide_slice(&target_buf).trim().to_string();
+        if target.is_empty() {
+            let mut raw_buf = [0u16; 1024];
+            let _ = link.GetPath(&mut raw_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
+            target = from_wide_slice(&raw_buf).trim().to_string();
+        }
+        if target.is_empty() {
+            return None;
+        }
+
+        let mut args_buf = [0u16; 1024];
+        let _ = link.GetArguments(&mut args_buf);
+        let args_str = from_wide_slice(&args_buf).trim().to_string();
+        let args = if args_str.is_empty() {
+            None
+        } else {
+            Some(args_str)
+        };
+        Some((target, args))
+    }
+}
+
+/// Extracts the real executable filename from Squirrel/Electron shortcut arguments such as
+/// `--processStart Discord.exe` or `--processStart="Slack.exe"`.
+pub fn extract_process_start_exe(args: &str) -> Option<String> {
+    let lower = args.to_ascii_lowercase();
+    let markers = ["--processstart=", "--processstart ", "--processstartandwait=", "--processstartandwait "];
+    for marker in markers {
+        if let Some(pos) = lower.find(marker) {
+            let rest = args[pos + marker.len()..].trim_start();
+            let raw_val = if let Some(after_quote) = rest.strip_prefix('"') {
+                after_quote.split('"').next().unwrap_or("")
+            } else {
+                rest.split_whitespace().next().unwrap_or("")
+            };
+            let trimmed = raw_val.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                let fname = std::path::Path::new(trimmed)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(trimmed);
+                if !fname.is_empty() {
+                    return Some(fname.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
 }

@@ -1,9 +1,11 @@
-use super::window_tracker::{focus_window, friendly_app_name, query_process_exe_path};
+use super::window_tracker::{
+    focus_window, force_quit_pids, friendly_app_name, query_process_exe_path,
+};
 use super::{from_wide_slice, send_key_chord, shell_open, to_wide};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{s, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
@@ -17,8 +19,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow, ShowWindow,
-    SW_SHOW,
+    EnumWindows, FindWindowW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, PostMessageW, ShowWindow, SW_SHOW, WM_CLOSE,
 };
 
 const TRAY_HOST_CLASSES: [&str; 3] = [
@@ -492,4 +494,113 @@ pub fn open_native_tray_overflow() {
         return;
     }
     send_key_chord(&[VK_LWIN, VK_B]);
+}
+
+/// Finds all running PIDs belonging to a discovered System Tray app (matches all processes
+/// sharing the same `exe_path`, plus `item.pid`). Never includes MacDock's own PID.
+pub fn find_all_pids_for_tray_item(item: &TrayAppItem) -> Vec<u32> {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut pids_out: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+
+    if item.pid != 0 && item.pid != own_pid && seen.insert(item.pid) {
+        pids_out.push(item.pid);
+    }
+
+    if !item.exe_path.is_empty() {
+        let target_exe = item.exe_path.to_ascii_lowercase();
+        let mut all_pids = vec![0u32; 2048];
+        let mut bytes_returned = 0u32;
+        unsafe {
+            let k32_name = to_wide("kernel32.dll");
+            if let Ok(hmod) = GetModuleHandleW(PCWSTR(k32_name.as_ptr())) {
+                if let Some(proc_addr) = GetProcAddress(hmod, s!("K32EnumProcesses")) {
+                    let enum_fn: K32EnumProcessesFn = std::mem::transmute(proc_addr);
+                    let ok = enum_fn(
+                        all_pids.as_mut_ptr(),
+                        (all_pids.len() * std::mem::size_of::<u32>()) as u32,
+                        &mut bytes_returned,
+                    );
+                    if ok != 0 {
+                        let count =
+                            (bytes_returned as usize / std::mem::size_of::<u32>()).min(all_pids.len());
+                        for &pid in &all_pids[..count] {
+                            if pid == 0 || pid == own_pid {
+                                continue;
+                            }
+                            if let Some(full_path) = query_process_exe_path(pid) {
+                                if full_path.to_ascii_lowercase() == target_exe && seen.insert(pid) {
+                                    pids_out.push(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pids_out
+}
+
+/// Cleanly closes a System Tray application:
+/// - Sends `WM_CLOSE` to all top-level windows belonging to its process(es).
+/// - If the app has NO visible user windows (pure background tray app like EVKey, IDM, FxSound,
+///   Garena, Riot Client that typically ignores `WM_CLOSE`), waits 300ms and terminates any
+///   remaining processes so clicking "Đóng ứng dụng" reliably exits the app.
+pub fn quit_tray_item(item: &TrayAppItem) -> bool {
+    let pids = find_all_pids_for_tray_item(item);
+    if pids.is_empty() {
+        return false;
+    }
+
+    struct Ctx {
+        pid_set: HashSet<u32>,
+        hwnds: Vec<isize>,
+        has_visible_window: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if ctx.pid_set.contains(&pid) && IsWindow(hwnd).as_bool() {
+            if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
+                ctx.has_visible_window = true;
+            }
+            ctx.hwnds.push(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pid_set: pids.iter().copied().collect(),
+        hwnds: Vec::new(),
+        has_visible_window: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+        for h in &ctx.hwnds {
+            let _ = PostMessageW(HWND(*h as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    if !ctx.has_visible_window {
+        let fallback_pids = pids.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            force_quit_pids(&fallback_pids);
+        });
+    }
+
+    true
+}
+
+/// Immediately force-quits all processes belonging to a System Tray application (`TerminateProcess`).
+pub fn force_quit_tray_item(item: &TrayAppItem) -> bool {
+    let pids = find_all_pids_for_tray_item(item);
+    if pids.is_empty() {
+        return false;
+    }
+    force_quit_pids(&pids);
+    true
 }
