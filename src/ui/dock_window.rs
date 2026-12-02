@@ -18,9 +18,9 @@ use crate::platform::tray_bridge::invoke_tray_icon;
 use crate::platform::window_tracker::{
     any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
     friendly_app_name, get_window_flight_rects, hide_app_windows, is_group_foreground_live,
-    is_window_minimized_live, is_window_valid_live, minimize_window, normalize_app_key,
-    quit_app_windows, set_dwm_transitions_disabled, show_app_windows, WinEventWatcher,
-    WM_MACDOCK_WINEVENT,
+    is_window_minimized_live, is_window_valid_live, live_foreground_overlaps_rect,
+    minimize_window, normalize_app_key, quit_app_windows, set_dwm_transitions_disabled,
+    show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{open_file_with_app, reveal_in_explorer, send_key_chord, shell_open, to_wide, RectI};
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
@@ -50,12 +50,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, WindowFromPoint, EVENT_SYSTEM_MINIMIZESTART,
+    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -337,8 +337,8 @@ impl DockApp {
         let pos = self.state.config.position;
 
         let desired = if vis < 0.15 {
-            // 4px reveal strip along screen edge when auto-hidden
-            let strip = (4.0 * scale).ceil() as i32;
+            // Ultra-thin 2px reveal strip along screen edge when auto-hidden (never blocks app controls!)
+            let strip = (2.0 * scale).ceil() as i32;
             match pos {
                 DockPosition::Bottom => {
                     RectI::new(mon.bounds.left, mon.bounds.bottom - strip, mon.bounds.right, mon.bounds.bottom)
@@ -354,11 +354,11 @@ impl DockApp {
             let max_rise = if self.state.config.magnification && self.state.mouse_over_dock {
                 (self.state.config.icon_size * (self.state.config.magnification_scale - 1.0)
                     * self.state.hover_blend.value)
-                    + 14.0
+                    + 4.0
             } else {
-                8.0
+                2.0
             };
-            let halo = 12.0_f32;
+            let halo = 5.0_f32;
             match pos {
                 DockPosition::Bottom => RectI::new(
                     (self.win_bounds.left + ((pill.left - halo) * scale).floor() as i32)
@@ -881,7 +881,25 @@ impl DockApp {
             }
         }
 
-        // Auto-hide check
+        // 1. FIRST verify whether the pointer is genuinely still over our visible Dock input window.
+        //    Running this BEFORE `should_hide` ensures the Dock NEVER gets stuck open or hovered
+        //    when the user moves away, switches apps, or another window covers the Dock region!
+        let pointer_over_dock_win = self.state.visibility_slide.value >= 0.20
+            && self.input_bounds.contains(pt.x, pt.y)
+            && unsafe { WindowFromPoint(pt) == self.input_hwnd };
+
+        if self.state.mouse_over_dock
+            && self.state.internal_drag.is_none()
+            && self.state.external_drag.is_none()
+            && self.state.resize_drag.is_none()
+            && !pointer_over_dock_win
+        {
+            self.state.mouse_over_dock = false;
+            self.state.hovered_divider = false;
+            self.set_high_fps(true);
+        }
+
+        // 2. Edge dwell check to summon a hidden Dock (prevents accidental 1ms edge grazes!)
         let at_edge = active_mon.is_cursor_at_edge(pt.x, pt.y, pos, 3);
         if at_edge {
             if self.state.reveal_edge_since.is_none() {
@@ -891,7 +909,7 @@ impl DockApp {
             self.state.reveal_edge_since = None;
         }
         let edge_triggered = self.state.reveal_edge_since.map_or(false, |t| {
-            t.elapsed().as_millis() >= self.state.config.auto_hide_delay_ms as u128
+            t.elapsed().as_millis() >= self.state.config.auto_hide_delay_ms.max(80) as u128
         });
 
         let keep_visible = self.state.mouse_over_dock
@@ -909,28 +927,22 @@ impl DockApp {
                     false
                 } else {
                     let check_rect = self.expected_visible_dock_screen_rect();
-                    any_window_overlaps_or_fullscreen(
-                        &self.state.windows,
-                        check_rect,
-                        active_mon.bounds,
-                    )
+                    live_foreground_overlaps_rect(check_rect, active_mon.bounds)
+                        || any_window_overlaps_or_fullscreen(
+                            &self.state.windows,
+                            check_rect,
+                            active_mon.bounds,
+                        )
                 }
             }
         };
 
-        // Also ensure pointer really left the dock if cursor moved away while hidden/showing
-        if self.state.mouse_over_dock
-            && self.state.internal_drag.is_none()
-            && self.state.external_drag.is_none()
-            && self.state.resize_drag.is_none()
-            && !self.input_bounds.contains(pt.x, pt.y)
-        {
-            self.state.mouse_over_dock = false;
-            self.set_high_fps(true);
-        }
-
         if should_hide != self.state.is_dock_hidden_target {
             self.state.is_dock_hidden_target = should_hide;
+            if should_hide {
+                self.state.mouse_over_dock = false;
+                self.state.hovered_divider = false;
+            }
             self.set_high_fps(true);
         }
     }
@@ -1143,6 +1155,14 @@ impl DockApp {
             return;
         }
 
+        // While Dock is auto-hidden, grazing the 2px reveal strip must NOT immediately lock
+        // `mouse_over_dock = true`! Let `evaluate_autohide_and_monitors` enforce the dwell timer.
+        if self.state.visibility_slide.value < 0.20 {
+            self.evaluate_autohide_and_monitors();
+            self.set_high_fps(true);
+            return;
+        }
+
         let (lx, ly) = self.screen_to_visual_dips(pt);
         let main = match self.state.config.position {
             DockPosition::Bottom => lx,
@@ -1165,7 +1185,11 @@ impl DockApp {
         }
         // Guard against false WM_MOUSELEAVE when input_hwnd resizes under a stationary pointer
         let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } && self.input_bounds.contains(pt.x, pt.y) {
+        if unsafe { GetCursorPos(&mut pt).is_ok() }
+            && self.state.visibility_slide.value >= 0.20
+            && self.input_bounds.contains(pt.x, pt.y)
+            && unsafe { WindowFromPoint(pt) == self.input_hwnd }
+        {
             return;
         }
         self.state.mouse_over_dock = false;

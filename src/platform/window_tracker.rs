@@ -347,6 +347,52 @@ pub fn get_foreground_app_info() -> Option<(String, isize, u32)> {
     }
 }
 
+/// Fast (< 0.01ms) LIVE check whether the current Win32 foreground window overlaps `dock_rect`
+/// or is fullscreen on `monitor_bounds`. Prevents stale window-list snapshots from ever keeping
+/// the Dock stuck open over a newly focused or maximized app!
+pub fn live_foreground_overlaps_rect(dock_rect: RectI, monitor_bounds: RectI) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null()
+            || !IsWindow(fg).as_bool()
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || is_window_cloaked(fg)
+        {
+            return false;
+        }
+        let own_pid = GetCurrentProcessId();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+        let cls = get_window_class(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+        ) {
+            return false;
+        }
+        let rect = get_extended_window_rect(fg);
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return false;
+        }
+        let covers_monitor = rect.left <= monitor_bounds.left + 2
+            && rect.top <= monitor_bounds.top + 2
+            && rect.right >= monitor_bounds.right - 2
+            && rect.bottom >= monitor_bounds.bottom - 2;
+        covers_monitor || rect.intersects(&dock_rect)
+    }
+}
+
 /// Checks if any visible non-minimized user window overlaps `dock_rect` OR is fullscreen on `monitor_bounds`.
 pub fn any_window_overlaps_or_fullscreen(
     windows: &[TrackedWindow],
