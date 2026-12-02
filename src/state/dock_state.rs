@@ -1,0 +1,520 @@
+use crate::config::{AutoHideMode, DockConfig, PinnedApp, PinnedFolder, ThemeMode};
+use crate::physics::animations::{BounceAnimation, PoofEffect};
+use crate::physics::magnification::{compute_dock_layout, DockLayoutResult, SlotSpec};
+use crate::physics::spring::Spring;
+use crate::platform::icon_extractor::{IconCache, IconImage};
+use crate::platform::monitors::{enumerate_monitors, MonitorInfo};
+use crate::platform::recycle_bin::{query_recycle_bin, RecycleBinStatus};
+use crate::platform::system_info::{query_system_status, SystemStatus};
+use crate::platform::window_tracker::{
+    enumerate_app_windows, get_foreground_app_info, normalize_app_key, TrackedWindow,
+};
+use crate::platform::{is_windows_dark_mode, RectI};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+#[derive(Debug, Clone)]
+pub enum DockSlotItem {
+    /// Windows 11 Start Menu button anchored at the far left of the Dock
+    StartMenu,
+    PinnedApp {
+        pinned_index: usize,
+        app: PinnedApp,
+        app_key: String,
+        windows: Vec<TrackedWindow>,
+    },
+    RunningApp {
+        app_key: String,
+        name: String,
+        exe_path: String,
+        windows: Vec<TrackedWindow>,
+    },
+    Separator {
+        /// True for the right-side main separator that can be dragged up/down to resize the Dock
+        is_resize_divider: bool,
+    },
+    MinimizedWindow {
+        window: TrackedWindow,
+    },
+    FolderStack {
+        folder_index: usize,
+        folder: PinnedFolder,
+    },
+    /// Unified macOS Control Center & System Menu (replaces the Top Menu Bar right inside the Dock!)
+    ControlMenu,
+    Trash {
+        status: RecycleBinStatus,
+    },
+    ExternalDragGap,
+}
+
+impl DockSlotItem {
+    pub fn tooltip_label(&self) -> Option<String> {
+        match self {
+            DockSlotItem::StartMenu => Some("Start".into()),
+            DockSlotItem::PinnedApp { app, .. } => Some(app.name.clone()),
+            DockSlotItem::RunningApp { name, .. } => Some(name.clone()),
+            DockSlotItem::MinimizedWindow { window } => Some(window.title.clone()),
+            DockSlotItem::FolderStack { folder, .. } => Some(folder.name.clone()),
+            DockSlotItem::ControlMenu => {
+                let st = unsafe { GetLocalTime() };
+                Some(format!("Control Center  {:02}:{:02}", st.wHour, st.wMinute))
+            }
+            DockSlotItem::Trash { status } => {
+                if status.is_empty() {
+                    Some("Trash".into())
+                } else {
+                    Some(format!("Trash ({} items)", status.item_count))
+                }
+            }
+            DockSlotItem::Separator { .. } | DockSlotItem::ExternalDragGap => None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        match self {
+            DockSlotItem::PinnedApp { windows, .. } => !windows.is_empty(),
+            DockSlotItem::RunningApp { windows, .. } => !windows.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub fn app_key(&self) -> Option<&str> {
+        match self {
+            DockSlotItem::PinnedApp { app_key, .. } => Some(app_key),
+            DockSlotItem::RunningApp { app_key, .. } => Some(app_key),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InternalDragState {
+    /// Some(idx) if dragging a pinned app; None if dragging an unpinned running app (can be dragged into pinned zone to pin!)
+    pub pinned_app_index: Option<usize>,
+    pub slot_index: usize,
+    pub label: String,
+    pub exe_path: String,
+    pub icon_key: String,
+    pub start_screen_x: i32,
+    pub start_screen_y: i32,
+    pub current_x: f32,
+    pub current_y: f32,
+    pub active: bool,
+    pub will_remove: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalDragState {
+    pub paths: Vec<String>,
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub drop_on_slot: Option<usize>,
+    pub insert_gap_pinned_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResizeDividerDrag {
+    pub start_screen_y: i32,
+    pub start_icon_size: f32,
+}
+
+pub struct DockState {
+    pub config: DockConfig,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor_idx: usize,
+    pub windows: Vec<TrackedWindow>,
+    pub foreground_app_name: String,
+    pub foreground_hwnd: isize,
+    pub foreground_pid: u32,
+    pub recycle_bin: RecycleBinStatus,
+    pub system_status: SystemStatus,
+    pub dark_mode: bool,
+
+    // Icon, thumbnail & pre-minimize window rect caches (for Genie zoom!)
+    pub icon_cache: IconCache,
+    pub thumbnail_cache: HashMap<isize, IconImage>,
+    pub last_window_rects: HashMap<isize, RectI>,
+
+    // Physics & animations
+    pub hover_blend: Spring,
+    /// 1.0 = fully visible, 0.0 = slid completely off-screen
+    pub visibility_slide: Spring,
+    pub is_dock_hidden_target: bool,
+    pub mouse_local_main: Option<f32>,
+    pub smoothed_mouse_main: Option<f32>,
+    pub mouse_over_dock: bool,
+    pub pressed_slot: Option<usize>,
+    pub bounces: HashMap<String, BounceAnimation>,
+    pub poofs: Vec<PoofEffect>,
+
+    // Interaction state
+    pub internal_drag: Option<InternalDragState>,
+    pub external_drag: Option<ExternalDragState>,
+    pub resize_drag: Option<ResizeDividerDrag>,
+    pub hovered_slot: Option<usize>,
+    pub hovered_divider: bool,
+
+    // Auto-hide & multi-monitor dwell timers
+    pub reveal_edge_since: Option<Instant>,
+    pub monitor_switch_candidate: Option<(usize, Instant)>,
+
+    // Cached current frame slots & layout
+    pub slots: Vec<DockSlotItem>,
+    pub layout: Option<DockLayoutResult>,
+    pub last_pill_screen_rect: RectI,
+
+    // Throttling timestamps
+    pub last_sys_poll: Instant,
+}
+
+impl DockState {
+    pub fn new(config: DockConfig) -> Self {
+        let monitors = enumerate_monitors();
+        let dark_mode = resolve_dark_mode(config.theme);
+        let recycle_bin = query_recycle_bin();
+        let system_status = query_system_status();
+
+        let mut state = Self {
+            config,
+            monitors,
+            active_monitor_idx: 0,
+            windows: Vec::new(),
+            foreground_app_name: "Finder".into(),
+            foreground_hwnd: 0,
+            foreground_pid: 0,
+            recycle_bin,
+            system_status,
+            dark_mode,
+            icon_cache: IconCache::new(),
+            thumbnail_cache: HashMap::new(),
+            last_window_rects: HashMap::new(),
+            hover_blend: Spring::macos_hover(0.0),
+            visibility_slide: Spring::macos_slide(1.0),
+            is_dock_hidden_target: false,
+            mouse_local_main: None,
+            smoothed_mouse_main: None,
+            mouse_over_dock: false,
+            pressed_slot: None,
+            bounces: HashMap::new(),
+            poofs: Vec::new(),
+            internal_drag: None,
+            external_drag: None,
+            resize_drag: None,
+            hovered_slot: None,
+            hovered_divider: false,
+            reveal_edge_since: None,
+            monitor_switch_candidate: None,
+            slots: Vec::new(),
+            layout: None,
+            last_pill_screen_rect: RectI::default(),
+            last_sys_poll: Instant::now(),
+        };
+        state.refresh_windows();
+        state
+    }
+
+    pub fn active_monitor(&self) -> MonitorInfo {
+        self.monitors
+            .get(self.active_monitor_idx)
+            .or_else(|| self.monitors.first())
+            .cloned()
+            .unwrap_or(MonitorInfo {
+                handle: 0,
+                device_name: "Primary".into(),
+                is_primary: true,
+                bounds: RectI::new(0, 0, 1920, 1080),
+                work_area: RectI::new(0, 0, 1920, 1080),
+                dpi: 96,
+            })
+    }
+
+    pub fn refresh_monitors(&mut self) {
+        self.monitors = enumerate_monitors();
+        if self.active_monitor_idx >= self.monitors.len() {
+            self.active_monitor_idx = 0;
+        }
+    }
+
+    pub fn refresh_theme(&mut self) {
+        self.dark_mode = resolve_dark_mode(self.config.theme);
+    }
+
+    pub fn refresh_windows(&mut self) {
+        let new_windows = enumerate_app_windows();
+
+        for w in &new_windows {
+            if let Some(b) = self.bounces.get_mut(&w.app_key) {
+                b.request_stop();
+            }
+            // Remember every visible non-minimized window's screen rect so Genie zoom has exact start/end bounds!
+            if !w.is_minimized && w.rect.width() > 40 && w.rect.height() > 40 {
+                self.last_window_rects.insert(w.hwnd, w.rect);
+            }
+        }
+
+        if let Some((name, fg_hwnd, fg_pid)) = get_foreground_app_info() {
+            self.foreground_app_name = name;
+            self.foreground_hwnd = fg_hwnd;
+            self.foreground_pid = fg_pid;
+        }
+
+        self.thumbnail_cache
+            .retain(|hwnd, _| new_windows.iter().any(|w| w.hwnd == *hwnd));
+        self.last_window_rects
+            .retain(|hwnd, _| new_windows.iter().any(|w| w.hwnd == *hwnd));
+
+        self.windows = new_windows;
+        self.rebuild_slots();
+    }
+
+    pub fn poll_background_status(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_sys_poll).as_millis() >= 1500 {
+            self.last_sys_poll = now;
+            let new_rb = query_recycle_bin();
+            if new_rb.is_empty() != self.recycle_bin.is_empty() {
+                self.icon_cache.invalidate("__trash_empty__");
+                self.icon_cache.invalidate("__trash_full__");
+            }
+            self.recycle_bin = new_rb;
+            self.system_status = query_system_status();
+            self.refresh_theme();
+        }
+    }
+
+    pub fn start_launch_bounce(&mut self, app_key: &str) {
+        if self.config.animate_opening_apps {
+            self.bounces.insert(
+                app_key.to_string(),
+                BounceAnimation::launching(self.config.icon_size),
+            );
+        }
+    }
+
+    pub fn rebuild_slots(&mut self) {
+        let mut slots = Vec::new();
+
+        let mut by_app: HashMap<String, Vec<TrackedWindow>> = HashMap::new();
+        for w in &self.windows {
+            by_app.entry(w.app_key.clone()).or_default().push(w.clone());
+        }
+
+        let insert_gap = self
+            .external_drag
+            .as_ref()
+            .and_then(|d| d.insert_gap_pinned_idx);
+
+        // 0. Windows Start Menu button (far left, just like Windows 11 Taskbar & Muelle!)
+        slots.push(DockSlotItem::StartMenu);
+
+        // 1. Left Zone: Pinned Applications
+        for (idx, pinned) in self.config.pinned_apps.iter().enumerate() {
+            if insert_gap == Some(idx) {
+                slots.push(DockSlotItem::ExternalDragGap);
+            }
+            let key = normalize_app_key(&pinned.path);
+            let pinned_stem = Path::new(&pinned.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase());
+
+            let mut matched = by_app.remove(&key).unwrap_or_default();
+            if matched.is_empty() {
+                if let Some(stem) = pinned_stem {
+                    let found_key = by_app
+                        .keys()
+                        .find(|k| {
+                            Path::new(k)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.eq_ignore_ascii_case(&stem))
+                                .unwrap_or(false)
+                        })
+                        .cloned();
+                    if let Some(fk) = found_key {
+                        matched = by_app.remove(&fk).unwrap_or_default();
+                    }
+                }
+            }
+
+            slots.push(DockSlotItem::PinnedApp {
+                pinned_index: idx,
+                app: pinned.clone(),
+                app_key: key,
+                windows: matched,
+            });
+        }
+        if insert_gap == Some(self.config.pinned_apps.len()) {
+            slots.push(DockSlotItem::ExternalDragGap);
+        }
+
+        // 2. Middle Zone: Unpinned Running Applications
+        if self.config.show_recent_apps && !by_app.is_empty() {
+            let mut running_keys: Vec<String> = by_app.keys().cloned().collect();
+            running_keys.sort();
+            if !running_keys.is_empty() {
+                slots.push(DockSlotItem::Separator {
+                    is_resize_divider: false,
+                });
+                for key in running_keys {
+                    if let Some(wins) = by_app.remove(&key) {
+                        if let Some(first) = wins.first() {
+                            slots.push(DockSlotItem::RunningApp {
+                                app_key: key,
+                                name: first.app_name.clone(),
+                                exe_path: first.exe_path.clone(),
+                                windows: wins,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Main Resize Divider separating Apps from Right Zone
+        slots.push(DockSlotItem::Separator {
+            is_resize_divider: true,
+        });
+
+        // 3a. Minimized Windows (live DWM thumbnails + app badge)
+        if self.config.show_minimized_windows {
+            for w in &self.windows {
+                if w.is_minimized {
+                    slots.push(DockSlotItem::MinimizedWindow { window: w.clone() });
+                }
+            }
+        }
+
+        // 3b. Pinned Folder Stacks
+        for (idx, folder) in self.config.pinned_folders.iter().enumerate() {
+            slots.push(DockSlotItem::FolderStack {
+                folder_index: idx,
+                folder: folder.clone(),
+            });
+        }
+
+        // 3c. Unified macOS Control Center / System Menu (moved from Top Bar right onto the Dock!)
+        slots.push(DockSlotItem::ControlMenu);
+
+        // 3d. Recycle Bin (Trash — always anchored at far right like macOS)
+        slots.push(DockSlotItem::Trash {
+            status: self.recycle_bin,
+        });
+
+        self.slots = slots;
+    }
+
+    /// Advances springs, bounce hops, poof clouds, and computes Muelle's exact zero-lag magnification layout.
+    pub fn step_physics(&mut self, dt: f32, dock_center_main: f32, max_length_dips: f32) -> bool {
+        let mut animating = false;
+
+        // Pass direct cursor position with ZERO double-smoothing lag (exact Muelle feel!).
+        // Hover entry/exit smoothness comes purely from the critically-damped `hover_blend` spring!
+        let want_hover = if self.mouse_over_dock
+            && self.internal_drag.as_ref().map_or(true, |d| !d.active)
+            && self.resize_drag.is_none()
+        {
+            1.0
+        } else {
+            0.0
+        };
+        self.hover_blend.set_target(want_hover);
+        let prev_hb = self.hover_blend.value;
+        let hb = self.hover_blend.step(dt);
+        if !self.hover_blend.is_settled() || (hb - prev_hb).abs() > 0.0001 {
+            animating = true;
+        }
+
+        // Visibility slide spring (auto-hide)
+        let target_vis = if self.is_dock_hidden_target { 0.0 } else { 1.0 };
+        self.visibility_slide.set_target(target_vis);
+        let prev_vis = self.visibility_slide.value;
+        let vis = self.visibility_slide.step(dt);
+        if !self.visibility_slide.is_settled() || (vis - prev_vis).abs() > 0.0001 {
+            animating = true;
+        }
+
+        // Step active launch / attention bounces
+        let mut bounce_offsets: HashMap<String, f32> = HashMap::new();
+        let mut finished_keys = Vec::new();
+        for (k, anim) in self.bounces.iter_mut() {
+            let (off, done) = anim.step(dt);
+            if done {
+                finished_keys.push(k.clone());
+            } else {
+                bounce_offsets.insert(k.clone(), off);
+                animating = true;
+            }
+        }
+        for k in finished_keys {
+            self.bounces.remove(&k);
+        }
+
+        // Step poof clouds
+        self.poofs.retain_mut(|p| {
+            let done = p.step(dt);
+            if !done {
+                animating = true;
+            }
+            !done
+        });
+
+        let specs: Vec<SlotSpec> = self
+            .slots
+            .iter()
+            .map(|item| match item {
+                DockSlotItem::Separator { .. } => SlotSpec::separator(),
+                DockSlotItem::ExternalDragGap => SlotSpec::drag_gap(1.0),
+                other => {
+                    let bounce = other
+                        .app_key()
+                        .and_then(|k| bounce_offsets.get(k).copied())
+                        .unwrap_or(0.0);
+                    SlotSpec::icon(1.0, bounce)
+                }
+            })
+            .collect();
+
+        let mut layout = compute_dock_layout(
+            &specs,
+            self.mouse_local_main,
+            self.hover_blend.value,
+            self.config.icon_size,
+            self.config.magnification,
+            self.config.magnification_scale,
+            self.config.magnification_radius,
+            dock_center_main,
+            max_length_dips,
+        );
+
+        // Apply subtle tactile press-down squash (0.91x) on clicked icon while preserving Muelle's
+        // exact closed-form elastic-band positioning (zero jitter, zero overlap!).
+        if let Some(pressed_idx) = self.pressed_slot {
+            if let Some(slot) = layout.slots.get_mut(pressed_idx) {
+                if slot.kind == crate::physics::magnification::SlotKind::Icon {
+                    slot.visual_size *= 0.91;
+                }
+            }
+        }
+
+        self.hovered_slot = layout.hovered_index;
+        self.layout = Some(layout);
+
+        animating || self.mouse_over_dock || self.internal_drag.is_some() || self.external_drag.is_some()
+    }
+
+    pub fn should_auto_hide_check(&self) -> bool {
+        self.config.auto_hide != AutoHideMode::Never
+    }
+}
+
+pub fn resolve_dark_mode(mode: ThemeMode) -> bool {
+    match mode {
+        ThemeMode::Auto => is_windows_dark_mode(),
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+    }
+}

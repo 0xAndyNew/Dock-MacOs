@@ -1,0 +1,52 @@
+pub mod context_menu;
+pub mod control_center;
+pub mod dock_window;
+pub mod menubar_window;
+pub mod settings_window;
+pub mod stacks_popup;
+pub mod zoom_animator;
+
+/// Shared command enum dispatched from Context Menu, Top Menu Bar, Control Center, and Settings back to DockController.
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    FocusWindow(isize),
+    LaunchNewInstance { path: String, args: Option<String> },
+    KeepInDock { name: String, path: String },
+    RemovePinnedApp(usize),
+    RevealInExplorer(String),
+    HideAppWindows(Vec<isize>),
+    ShowAppWindows(Vec<isize>),
+    QuitAppWindows(Vec<isize>),
+    ForceQuitPids(Vec<u32>),
+    RestoreMinimized(isize),
+    CloseWindow(isize),
+    OpenFolder(String),
+    SetFolderViewStyle(usize, crate::config::StackViewStyle),
+    RemovePinnedFolder(usize),
+    OpenTrash,
+    EmptyTrash,
+    ToggleMagnification,
+    SetAutoHide(crate::config::AutoHideMode),
+    SetPosition(crate::config::DockPosition),
+    SetTheme(crate::config::ThemeMode),
+    SetGlassMaterial(crate::config::GlassMaterial),
+    SetMultiMonitor(crate::config::MultiMonitorMode),
+    SetIconSize(f32),
+    SetMagnificationScale(f32),
+    ToggleHideTaskbar,
+    ToggleReserveWorkArea,
+    ToggleMenuBar,
+    ToggleMinimizedWindows,
+    ToggleBounceAnimation,
+    ToggleWindowZoom,
+    ToggleSquircleIcons,
+    ToggleLaunchAtStartup,
+    InvokeTrayIcon(String),
+    AddAppFromDialog,
+    OpenSettings,
+    OpenControlCenter { screen_x: i32, screen_y: i32 },
+    OpenMenuBarDropdown { action: crate::render::menubar_renderer::MenuBarAction, screen_x: i32, screen_y: i32 },
+    RestoreTaskbarAndQuit,
+}
+
+pub const WM_MACDOCK_COMMAND: u32 = 0x8000 + 105;

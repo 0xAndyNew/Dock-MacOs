@@ -1,0 +1,68 @@
+use super::DockConfig;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn config_file_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("MacDock").join("config.toml")
+}
+
+pub fn load_config() -> DockConfig {
+    load_config_from(&config_file_path())
+}
+
+pub fn load_config_from(path: &Path) -> DockConfig {
+    match fs::read_to_string(path) {
+        Ok(contents) => match toml::from_str::<DockConfig>(&contents) {
+            Ok(mut cfg) => {
+                // Migrate older v0/v1/v2 configs cleanly to v3:
+                // - Top horizontal menu bar removed
+                // - Minimize windows into their own app icon (no duplicate minimized icons cluttering Dock)
+                // - Authentic refined Windows icons (no white box wrapper)
+                if cfg.config_version < 6 {
+                    cfg.config_version = 6;
+                    cfg.hide_windows_taskbar = true;
+                    cfg.auto_hide = crate::config::AutoHideMode::Intelligent;
+                    cfg.auto_hide_delay_ms = 60;
+                    cfg.icon_size = 48.0;
+                    cfg.magnification_scale = 1.62;
+                    cfg.magnification_radius = 3.0;
+                    cfg.show_menu_bar = false;
+                    cfg.show_minimized_windows = false;
+                    cfg.macos_squircle_icons = false;
+                    cfg.window_zoom_animation = true;
+                    cfg.glass_material = crate::config::GlassMaterial::LiquidGlass;
+                    let _ = save_config_to(path, &cfg);
+                }
+                cfg.clamp_values();
+                cfg
+            }
+            Err(err) => {
+                tracing::warn!("Failed to parse config {:?}: {}, falling back to defaults", path, err);
+                DockConfig::default()
+            }
+        },
+        Err(_) => {
+            let cfg = DockConfig::default();
+            let _ = save_config_to(path, &cfg);
+            cfg
+        }
+    }
+}
+
+pub fn save_config(cfg: &DockConfig) -> std::io::Result<()> {
+    save_config_to(&config_file_path(), cfg)
+}
+
+pub fn save_config_to(path: &Path, cfg: &DockConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let serialized = toml::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // Atomic-ish write via temp file then rename so sudden shutdown never corrupts config
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, serialized)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}

@@ -1,0 +1,344 @@
+pub mod persistence;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockPosition {
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Default for DockPosition {
+    fn default() -> Self {
+        Self::Bottom
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoHideMode {
+    /// Always visible (optionally reserves screen work area)
+    Never,
+    /// Automatically hides whenever any non-minimized window overlaps the dock or enters fullscreen
+    Intelligent,
+    /// Always hidden until the cursor touches the screen edge
+    Always,
+}
+
+impl Default for AutoHideMode {
+    fn default() -> Self {
+        Self::Intelligent
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Auto,
+    Dark,
+    Light,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Muelle-identical macOS Dock glass materials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassMaterial {
+    /// Classic macOS Sonoma light/dark translucent glass
+    Standard,
+    /// Denser frosted macOS acrylic glass
+    Frosted,
+    /// Ultra-transparent clear crystal lens glass
+    Clear,
+    /// macOS 26 Tahoe Liquid Glass with 5-stop optical coating and bright diagonal rim
+    LiquidGlass,
+}
+
+impl Default for GlassMaterial {
+    fn default() -> Self {
+        Self::LiquidGlass
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MultiMonitorMode {
+    /// macOS behavior: push cursor against the bottom edge of any monitor to summon the Dock there
+    FollowMouse,
+    /// Stay on primary monitor only
+    PrimaryOnly,
+}
+
+impl Default for MultiMonitorMode {
+    fn default() -> Self {
+        Self::FollowMouse
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StackViewStyle {
+    Automatic,
+    Fan,
+    Grid,
+}
+
+impl Default for StackViewStyle {
+    fn default() -> Self {
+        Self::Automatic
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedApp {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub aumid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedFolder {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub view_style: StackViewStyle,
+}
+
+fn default_zero() -> u32 {
+    0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    /// Internal config schema version for smooth migrations
+    #[serde(default = "default_zero")]
+    pub config_version: u32,
+    /// Base icon size in DIPs (32.0 .. 96.0)
+    pub icon_size: f32,
+    /// Enable macOS parabolic magnification on hover
+    pub magnification: bool,
+    /// Maximum magnification multiplier (1.0 .. 2.4)
+    pub magnification_scale: f32,
+    /// Radius of magnification influence measured in icon slots
+    pub magnification_radius: f32,
+    /// Screen edge where the Dock resides
+    pub position: DockPosition,
+    /// Auto-hide strategy
+    pub auto_hide: AutoHideMode,
+    /// Hover dwell delay in milliseconds before showing a hidden Dock
+    pub auto_hide_delay_ms: u32,
+    /// Multi-monitor behavior
+    pub multi_monitor: MultiMonitorMode,
+    /// Dwell time (ms) at another monitor's bottom edge before Dock transfers over
+    pub monitor_switch_delay_ms: u32,
+    /// Visual theme (Auto follows Windows Dark/Light mode)
+    pub theme: ThemeMode,
+    /// Muelle glass material preset (LiquidGlass, Standard, Frosted, Clear)
+    pub glass_material: GlassMaterial,
+    /// Glass tint opacity (0.25 .. 0.95)
+    pub glass_opacity: f32,
+    /// Hide native Windows Taskbar on all monitors
+    pub hide_windows_taskbar: bool,
+    /// Reserve work area at screen bottom when AutoHideMode::Never (Pinned Dock)
+    pub reserve_dock_work_area: bool,
+    /// Show the optional macOS Top Menu Bar (disabled by default; integrated into Dock Control Menu)
+    pub show_menu_bar: bool,
+    /// Show minimized windows in the right zone with live DWM thumbnails
+    pub show_minimized_windows: bool,
+    /// Show running unpinned apps in a separate middle section
+    pub show_recent_apps: bool,
+    /// Show bounce animation when launching applications
+    pub animate_opening_apps: bool,
+    /// Show Genie/Scale zoom animation when minimizing & restoring windows
+    pub window_zoom_animation: bool,
+    /// Frame Windows app icons in consistent macOS Sequoia squircle style
+    pub macos_squircle_icons: bool,
+    /// Show indicator dots beneath open applications
+    pub show_running_indicators: bool,
+    /// Launch MacDock automatically when signing in to Windows
+    pub launch_at_startup: bool,
+    /// Use 24-hour clock format
+    pub clock_24h: bool,
+    /// Show seconds in clock
+    pub clock_show_seconds: bool,
+    /// Pinned applications on the left side of the Dock
+    pub pinned_apps: Vec<PinnedApp>,
+    /// Pinned folders (Stacks) on the right side of the Dock
+    pub pinned_folders: Vec<PinnedFolder>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            config_version: 6,
+            icon_size: 48.0, // Muelle DEFAULT icon size (48px + 12px gap + 9px padding = 66px height)
+            magnification: true,
+            magnification_scale: 1.62,
+            magnification_radius: 3.0,
+            position: DockPosition::Bottom,
+            auto_hide: AutoHideMode::Intelligent, // Auto-hides cleanly whenever an active app covers the bottom!
+            auto_hide_delay_ms: 60,
+            multi_monitor: MultiMonitorMode::FollowMouse,
+            monitor_switch_delay_ms: 220,
+            theme: ThemeMode::Auto,
+            glass_material: GlassMaterial::LiquidGlass,
+            glass_opacity: 0.48,
+            hide_windows_taskbar: true,
+            reserve_dock_work_area: true,
+            show_menu_bar: false,
+            show_minimized_windows: false, // Minimize into the app's own Dock icon (clean macOS style!)
+            show_recent_apps: true,
+            animate_opening_apps: true,
+            window_zoom_animation: true,
+            macos_squircle_icons: false, // Keep authentic Windows icons, refined with auto-trim & soft shadow!
+            show_running_indicators: true,
+            launch_at_startup: false,
+            clock_24h: true,
+            clock_show_seconds: false,
+            pinned_apps: default_pinned_apps(),
+            pinned_folders: default_pinned_folders(),
+        }
+    }
+}
+
+impl DockConfig {
+    pub fn clamp_values(&mut self) {
+        self.icon_size = self.icon_size.clamp(32.0, 96.0);
+        self.magnification_scale = self.magnification_scale.clamp(1.0, 2.5);
+        self.magnification_radius = self.magnification_radius.clamp(1.5, 4.5);
+        self.glass_opacity = self.glass_opacity.clamp(0.20, 0.95);
+        self.auto_hide_delay_ms = self.auto_hide_delay_ms.min(1000);
+        self.monitor_switch_delay_ms = self.monitor_switch_delay_ms.clamp(50, 1500);
+    }
+}
+
+/// Discovers common installed Windows apps so the Dock looks great out of the box.
+pub fn default_pinned_apps() -> Vec<PinnedApp> {
+    let mut apps = Vec::new();
+
+    // File Explorer (macOS Finder equivalent — always first!)
+    apps.push(PinnedApp {
+        name: "Explorer".into(),
+        path: r"C:\Windows\explorer.exe".into(),
+        args: None,
+        aumid: None,
+    });
+
+    let candidates: &[(&str, &[&str])] = &[
+        (
+            "Google Chrome",
+            &[
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            ],
+        ),
+        (
+            "Microsoft Edge",
+            &[
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ],
+        ),
+        (
+            "Visual Studio Code",
+            &[
+                r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+                r"C:\Program Files\Microsoft VS Code\Code.exe",
+            ],
+        ),
+        (
+            "Windows Terminal",
+            &[
+                r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe",
+                r"C:\Windows\System32\cmd.exe",
+            ],
+        ),
+        (
+            "Notepad",
+            &[r"C:\Windows\System32\notepad.exe"],
+        ),
+        (
+            "Task Manager",
+            &[r"C:\Windows\System32\Taskmgr.exe"],
+        ),
+        (
+            "Settings",
+            &[r"ms-settings:"],
+        ),
+    ];
+
+    for (name, paths) in candidates {
+        for raw_path in *paths {
+            if raw_path.starts_with("ms-settings:") {
+                apps.push(PinnedApp {
+                    name: (*name).into(),
+                    path: (*raw_path).into(),
+                    args: None,
+                    aumid: None,
+                });
+                break;
+            }
+            let expanded = expand_env_path(raw_path);
+            if expanded.exists() {
+                apps.push(PinnedApp {
+                    name: (*name).into(),
+                    path: expanded.to_string_lossy().into_owned(),
+                    args: None,
+                    aumid: None,
+                });
+                break;
+            }
+        }
+    }
+
+    apps
+}
+
+pub fn default_pinned_folders() -> Vec<PinnedFolder> {
+    let mut folders = Vec::new();
+    if let Some(dl) = dirs::download_dir() {
+        if dl.exists() {
+            folders.push(PinnedFolder {
+                name: "Downloads".into(),
+                path: dl.to_string_lossy().into_owned(),
+                view_style: StackViewStyle::Automatic,
+            });
+        }
+    }
+    if let Some(docs) = dirs::document_dir() {
+        if docs.exists() {
+            folders.push(PinnedFolder {
+                name: "Documents".into(),
+                path: docs.to_string_lossy().into_owned(),
+                view_style: StackViewStyle::Automatic,
+            });
+        }
+    }
+    folders
+}
+
+fn expand_env_path(raw: &str) -> PathBuf {
+    let mut s = raw.to_string();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        s = s.replace("%LOCALAPPDATA%", &local);
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        s = s.replace("%APPDATA%", &roaming);
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        s = s.replace("%USERPROFILE%", &profile);
+    }
+    PathBuf::from(s)
+}

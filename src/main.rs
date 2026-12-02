@@ -1,0 +1,112 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use macdock::config::persistence::load_config;
+use macdock::platform::taskbar::TaskbarSafetyGuard;
+use macdock::platform::to_wide;
+use macdock::ui::dock_window::DockApp;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+};
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+struct HighResTimerGuard;
+impl HighResTimerGuard {
+    fn enable() -> Self {
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+fn main() {
+    let _hi_res_timer = HighResTimerGuard::enable();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    // 1. Enable crisp Per-Monitor V2 DPI scaling (essential for multi-monitor setups!)
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // 2. Prevent running duplicate instances
+    let mutex_name = to_wide("Local\\MacDockRustSingleInstance");
+    let _single_instance = unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            tracing::warn!("MacDock is already running.");
+            return;
+        }
+        handle
+    };
+
+    // 3. Initialize OLE STA (required for BOTH RegisterDragDrop and COM/WinRT!) & DispatcherQueue
+    let _dispatcher_queue = unsafe {
+        let _ = OleInitialize(None);
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })
+        .ok()
+    };
+
+    let config = load_config();
+    tracing::info!(
+        "Starting MacDock (icon_size={}, auto_hide={:?}, multi_monitor={:?}, menu_bar={})",
+        config.icon_size,
+        config.auto_hide,
+        config.multi_monitor,
+        config.show_menu_bar
+    );
+
+    // 4. Install 4-layer Taskbar Safety Guard (RAII Drop + Panic Hook + Ctrl-C + Hotkey Ctrl+Shift+Alt+T)
+    let _taskbar_guard = TaskbarSafetyGuard::install(config.hide_windows_taskbar);
+
+    let _app = match DockApp::create(config) {
+        Ok(app) => app,
+        Err(err) => {
+            tracing::error!("Failed to create MacDock application: {:?}", err);
+            unsafe {
+                OleUninitialize();
+            }
+            return;
+        }
+    };
+
+    // 5. Standard Win32 event loop
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        OleUninitialize();
+    }
+}
