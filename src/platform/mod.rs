@@ -154,6 +154,33 @@ pub fn is_windows_dark_mode() -> bool {
     true
 }
 
+/// Computes the proper working directory (`lpDirectory`) for `ShellExecuteW`:
+/// - For executable/file paths on disk (not `.lnk`, not directories, not URIs), returns the file's
+///   parent folder so apps never inherit MacDock's own CWD (`System32`, `Downloads`, etc.).
+/// - For `.lnk` shortcuts, returns `None` so Windows Shell honors the shortcut's own `Start in` directory.
+/// - For URIs (`ms-settings:`, `shell:`, `http:`) and folders, returns `None`.
+pub fn infer_launch_working_dir(target: &str) -> Option<String> {
+    let trimmed = target.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || lower.ends_with(".lnk")
+        || lower.starts_with("shell:")
+        || lower.starts_with("ms-settings:")
+        || lower.contains("://")
+    {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.is_dir() {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() || !parent.is_dir() {
+        return None;
+    }
+    Some(parent.to_string_lossy().into_owned())
+}
+
 /// Launches an application, folder, URI (`ms-settings:`, `shell:RecycleBinFolder`, `shell:AppsFolder\<AUMID>`), or document.
 pub fn shell_open(target: &str, args: Option<&str>) {
     if target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
@@ -175,13 +202,16 @@ pub fn shell_open(target: &str, args: Option<&str>) {
     let verb = to_wide("open");
     let file = to_wide(target);
     let params = args.map(to_wide);
+    let work_dir = infer_launch_working_dir(target).map(|d| to_wide(&d));
     unsafe {
         ShellExecuteW(
             HWND::default(),
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-            PCWSTR::null(),
+            work_dir
+                .as_ref()
+                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             SW_SHOWNORMAL,
         );
     }
@@ -424,7 +454,11 @@ pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String
                 .and_then(|s| s.to_str())
                 .map(|s| s.eq_ignore_ascii_case("update.exe"))
                 .unwrap_or(false);
-            if args.is_none() && !is_update_stub && std::path::Path::new(&target).exists() {
+            if args.is_none()
+                && !is_update_stub
+                && !shortcut_has_custom_working_dir(&start_lnk, &target)
+                && std::path::Path::new(&target).exists()
+            {
                 return Some(target);
             }
         }
@@ -628,6 +662,47 @@ pub fn resolve_shortcut_target(path: &str) -> Option<(String, Option<String>)> {
             Some(args_str)
         };
         Some((target, args))
+    }
+}
+
+/// Returns `true` when a `.lnk` shortcut specifies a `WorkingDirectory` ("Start in") that differs
+/// from `target_exe`'s parent folder — meaning unwrapping the `.lnk` to bare `.exe` would lose
+/// required working-directory context.
+pub fn shortcut_has_custom_working_dir(lnk_path: &str, target_exe: &str) -> bool {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return false;
+    }
+    unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(persist) = link.cast::<IPersistFile>() else {
+            return false;
+        };
+        let wide_lnk = to_wide(lnk_path);
+        if persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).is_err() {
+            return false;
+        }
+        let mut wd_buf = [0u16; 1024];
+        if link.GetWorkingDirectory(&mut wd_buf).is_err() {
+            return false;
+        }
+        let wd = from_wide_slice(&wd_buf)
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if wd.is_empty() {
+            return false;
+        }
+        let target_parent = std::path::Path::new(target_exe)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        wd != target_parent
     }
 }
 

@@ -26,12 +26,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
+    PostMessageW, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW, SC_MINIMIZE, SW_FORCEMINIMIZE, SW_HIDE,
-    SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
-    WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -890,31 +890,27 @@ pub fn minimize_window(hwnd_val: isize) -> bool {
             return PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0))
                 .is_ok();
         }
-        // Background fallback for stubborn custom-chrome / UWP / multi-monitor apps that ignore SW_MINIMIZE:
-        // Tier 2 (+70ms): WM_SYSCOMMAND(SC_MINIMIZE) — exact titlebar `_` button message.
-        // Tier 3 (+140ms): SW_FORCEMINIMIZE — forces minimize if still visible & non-iconic.
+        // Safe background fallback for custom-chrome / UWP / multi-monitor apps that ignore SW_MINIMIZE:
+        // Sends WM_SYSCOMMAND(SC_MINIMIZE) — the exact titlebar `_` button message — without ever using
+        // `SW_FORCEMINIMIZE` (which can corrupt Qt 6 / Electron / tray-enabled windows).
         std::thread::spawn(move || {
             let h = HWND(hwnd_val as *mut _);
-            std::thread::sleep(std::time::Duration::from_millis(70));
+            std::thread::sleep(std::time::Duration::from_millis(110));
             if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
                 let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
-                {
-                    let _ = ShowWindowAsync(h, SW_FORCEMINIMIZE);
-                }
             }
         });
         true
     }
 }
 
+/// Safely hides app windows by minimizing them cleanly (`SW_MINIMIZE`) rather than calling
+/// `ShowWindow(SW_HIDE)`. Calling `SW_HIDE` from an external process hides the HWND behind
+/// frameworks like Qt 6 (Telegram Desktop) and Electron, leaving their internal `isVisible()`
+/// desynced so even re-launching from Windows Start Menu cannot unhide the window!
 pub fn hide_app_windows(hwnds: &[isize]) {
     for &h in hwnds {
-        let hwnd = HWND(h as *mut _);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
+        let _ = minimize_window(h);
     }
 }
 

@@ -282,6 +282,38 @@ pub fn clean_tray_display_name(raw_tooltip: Option<&str>, exe_path: &str, fname:
     friendly_app_name(exe_path, fname)
 }
 
+/// Returns `true` for classic single-instance tray utilities that pop up a warning dialog
+/// (`"A previous instance is already running"`) or spawn unwanted duplicates if re-launched
+/// directly while already running in the tray (UniKey, EVKey, Lightshot, KeePass, IDM, FxSound…).
+/// Normal desktop apps (Telegram, Zalo, Chrome, Edge, Antigravity, CA PAM Client, Riot Client, etc.)
+/// return `false` so clicking them on the Dock launches/wakes them natively just like Windows Taskbar!
+pub fn is_tray_only_single_instance_utility(exe_path: &str) -> bool {
+    let stem = Path::new(exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    stem.starts_with("unikey")
+        || stem.starts_with("evkey")
+        || stem.starts_with("autohotkey")
+        || matches!(
+            stem.as_str(),
+            "lightshot"
+                | "greenshot"
+                | "keepass"
+                | "idman"
+                | "dfx"
+                | "fxsound"
+                | "sharex"
+                | "ditto"
+                | "everything"
+                | "vgtray"
+                | "onedrive"
+                | "nvcontainer"
+                | "nvidia overlay"
+        )
+}
+
 /// Returns `true` ONLY for running apps that safely bring their existing window to front when
 /// their executable is re-invoked (single-instance wake). Returns `false` for tray-only utilities
 /// like UniKey, EVKey, Lightshot, Greenshot, KeePass, IDM, AutoHotkey, etc. that would show an
@@ -316,6 +348,10 @@ pub fn can_safely_wake_by_relaunch(exe_path: &str) -> bool {
             | "viber"
             | "notion"
             | "obsidian"
+            | "capamclient"
+            | "garena"
+            | "riot client"
+            | "riotclientservices"
     )
 }
 
@@ -950,16 +986,92 @@ fn restore_app_hwnd_reliably(hwnd_val: isize) -> bool {
     }
 }
 
-/// Activates/restores a System Tray application identically to Windows System Tray:
-/// 1) Finds and directly restores/unhides the app's real main window across ALL of its PIDs
-///    (works immediately for apps minimized to tray via `SW_HIDE` + `SW_MINIMIZE` like KeePass, EVKey, IDM, Zalo, Telegram, FPT Chat).
-/// 2) Invokes the app's genuine Windows System Tray icon via UIA (and if hidden inside Windows 11's
-///    closed overflow chevron, briefly opens the overflow flyout to click the REAL tray button!).
-///    When UIA click succeeds (e.g. UniKey E/V toggle, Lightshot capture, OneDrive flyout), returns
-///    immediately and NEVER re-launches the `.exe`!
-/// 3) Only falls back to re-launching `.exe` for apps known to wake safely on re-launch; for
-///    single-instance tray utilities (UniKey, EVKey, Lightshot, etc.), opens the native Windows tray
-///    overflow cleanly instead of triggering `"A previous instance is already running"`!
+/// Finds the highest-scoring ALREADY-VISIBLE (or minimized, NOT `SW_HIDE`) top-level window
+/// across all PIDs of an app. Safe for every framework (Qt 6, Electron, Chromium, Java, Win32).
+fn find_visible_app_window_for_pids(pids: &[u32]) -> Option<isize> {
+    if pids.is_empty() {
+        return None;
+    }
+    struct Ctx {
+        pid_set: HashSet<u32>,
+        best_hwnd: isize,
+        best_score: i32,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if !ctx.pid_set.contains(&pid)
+            || !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+        {
+            return BOOL(1);
+        }
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let mut tbuf = vec![0u16; (title_len + 1) as usize];
+        let twritten = GetWindowTextW(hwnd, &mut tbuf);
+        let title = String::from_utf16_lossy(&tbuf[..twritten as usize]);
+
+        let mut cbuf = [0u16; 256];
+        let cwritten = GetClassNameW(hwnd, &mut cbuf);
+        let class_name = from_wide_slice(&cbuf[..cwritten as usize]);
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_owner = !GetWindow(hwnd, GW_OWNER).unwrap_or_default().0.is_null();
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let normal_rect = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            RectI::from(wp.rcNormalPosition)
+        } else {
+            RectI::default()
+        };
+
+        if let Some(score) = score_tray_restore_window(
+            &title,
+            &class_name,
+            style,
+            ex_style,
+            has_owner,
+            true,
+            normal_rect,
+        ) {
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best_hwnd = hwnd.0 as isize;
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pid_set: pids.iter().copied().collect(),
+        best_hwnd: 0,
+        best_score: i32::MIN,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    (ctx.best_hwnd != 0).then_some(ctx.best_hwnd)
+}
+
+/// Activates/restores a System Tray application safely, matching native Windows behavior:
+/// 1) If the app already has a visible/minimized window (NOT `SW_HIDE`), focuses/restores it directly.
+/// 2) For modern single-instance apps (Telegram/Qt6, Zalo, Discord, Chrome, Edge, Antigravity, etc.),
+///    wakes them via their official launcher (`launch_app`) BEFORE ever poking hidden HWNDs —
+///    preventing Qt 6 / Electron / Chromium visibility state desyncs!
+/// 3) Invokes the app's genuine Windows System Tray button via UIA (main tray + Win11 overflow).
+/// 4) UniKey official Control Panel hotkey (`Ctrl + Shift + F5`).
+/// 5) Direct `SW_HIDE` window unhide ONLY for classic Win32 tray utilities (UniKey, EVKey, KeePass, IDM)
+///    where re-launching would pop up `"A previous instance is already running"`.
+/// 6) Native `launch_app` fallback for normal desktop apps, or Windows tray overflow for pure tray utilities.
 pub fn activate_tray_item(item: &TrayAppItem) -> bool {
     let pids = find_all_pids_for_tray_item(item);
     let exe_stem = Path::new(&item.exe_path)
@@ -967,19 +1079,35 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let is_tray_utility = is_tray_only_single_instance_utility(&item.exe_path);
+    let aumid = pids.iter().find_map(|&p| query_process_aumid(p));
 
-    // 1. Direct restore of real main application window (visible, minimized, OR tray-hidden,
-    //    including owned Win32 dialogs like UniKey's `#32770` Control Panel!)
-    if let Some(hwnd_val) = find_best_app_window_for_pids(&pids) {
-        if restore_app_hwnd_reliably(hwnd_val) {
-            return true;
-        }
+    // 1. Safe focus/restore when an already-visible (or minimized, non-SW_HIDE) window exists
+    if let Some(hwnd_val) = find_visible_app_window_for_pids(&pids) {
+        focus_window(hwnd_val);
+        return true;
     }
 
-    // 1b. UniKey special fallback: if UniKey's Control Panel dialog hasn't been created yet
-    //     (or UniKey runs elevated), UniKey's official built-in hotkey `Ctrl + Shift + F5`
-    //     immediately opens the UniKey Control Panel window!
+    // 2. For apps with official single-instance IPC wake (Telegram Qt 6, Zalo, Discord, Chrome,
+    //    Edge, Antigravity, Slack, Spotify, Steam, etc.), wake natively via `launch_app` instead
+    //    of forcibly calling `ShowWindow(SW_SHOW)` on their tray-hidden internal HWND!
+    if can_safely_wake_by_relaunch(&item.exe_path)
+        && !item.exe_path.is_empty()
+        && (Path::new(&item.exe_path).exists() || aumid.is_some())
+    {
+        launch_app(&item.exe_path, None, aumid.as_deref());
+        return true;
+    }
+
+    // 3. UniKey special handling: restore its existing `#32770` Control Panel dialog or trigger
+    //    UniKey's official built-in hotkey `Ctrl + Shift + F5` BEFORE clicking its tray icon
+    //    (since a single left-click on UniKey's tray icon only toggles E/V mode).
     if exe_stem.starts_with("unikey") && !pids.is_empty() {
+        if let Some(hwnd_val) = find_best_app_window_for_pids(&pids) {
+            if restore_app_hwnd_reliably(hwnd_val) {
+                return true;
+            }
+        }
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(45));
             send_key_chord(&[VK_CONTROL, VK_SHIFT, VK_F5]);
@@ -987,12 +1115,12 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
         return true;
     }
 
-    // 2. Native UIA tray button click (main tray + currently open overflow)
+    // 4. Native UIA tray button click (main tray + currently open overflow)
     if invoke_tray_icon_matching(item, &TRAY_HOST_CLASSES) {
         return true;
     }
 
-    // 2b. On Windows 11, hidden overflow icons live inside `TopLevelWindowForOverflowXamlIsland`
+    // 4b. On Windows 11, hidden overflow icons live inside `TopLevelWindowForOverflowXamlIsland`
     //     which only populates UIA buttons once the chevron is opened. Briefly open it and click
     //     the real icon natively (fixes Lightshot, OneDrive, FTMS with zero error popups!).
     if invoke_tray_chevron() {
@@ -1009,11 +1137,18 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
         }
     }
 
-    // 3. Only re-launch an already-running process if it's known to safely wake its existing window
-    //    (or if no process is currently running at all). NEVER re-launch UniKey/Lightshot/EVKey!
-    let aumid = pids.iter().find_map(|&p| query_process_aumid(p));
-    let safe_to_launch = pids.is_empty() || can_safely_wake_by_relaunch(&item.exe_path);
-    if safe_to_launch
+    // 5. Direct hidden-window restore ONLY for classic Win32 single-instance tray utilities
+    //    (EVKey, KeePass, IDM, FxSound) — NEVER poke Qt 6 / Electron / Java `SW_HIDE` HWNDs!
+    if is_tray_utility {
+        if let Some(hwnd_val) = find_best_app_window_for_pids(&pids) {
+            if restore_app_hwnd_reliably(hwnd_val) {
+                return true;
+            }
+        }
+    }
+
+    // 6. Native `launch_app` fallback for any non-tray-utility desktop app (or if not running at all)
+    if (pids.is_empty() || !is_tray_utility)
         && !item.exe_path.is_empty()
         && (Path::new(&item.exe_path).exists() || aumid.is_some())
     {
@@ -1026,16 +1161,23 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
     false
 }
 
-/// Checks if a pinned Dock executable (e.g. UniKey, EVKey, Lightshot, KeePass, Zalo) is ALREADY
-/// running hidden in the System Tray; if so, wakes/restores it cleanly instead of launching a
-/// duplicate `.exe` instance!
+/// Checks if a pinned Dock executable is a classic single-instance tray utility (UniKey, EVKey,
+/// Lightshot, KeePass, IDM, FxSound…) that is ALREADY running in the System Tray; if so, wakes it
+/// via its tray mechanism instead of triggering `"A previous instance is already running"`.
+///
+/// For all regular desktop apps (Telegram, Zalo, Chrome, Edge, Antigravity, CA PAM Client, Riot,
+/// Discord, etc.), returns `false` so the Dock calls `launch_app` identically to Windows Taskbar!
 pub fn activate_running_tray_app_by_path(exe_path: &str) -> bool {
     let fname = Path::new(exe_path)
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if fname.is_empty() || !fname.ends_with(".exe") || is_ignored_system_tray_exe(&fname) {
+    if fname.is_empty()
+        || !fname.ends_with(".exe")
+        || is_ignored_system_tray_exe(&fname)
+        || !is_tray_only_single_instance_utility(exe_path)
+    {
         return false;
     }
     let running = enumerate_running_process_map();
@@ -1156,7 +1298,7 @@ pub fn quit_tray_item(item: &TrayAppItem) -> bool {
     if !ctx.has_visible_window {
         let fallback_pids = pids.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(800));
             force_quit_pids(&fallback_pids);
         });
     }

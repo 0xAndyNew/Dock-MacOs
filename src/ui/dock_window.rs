@@ -3400,7 +3400,11 @@ fn resolve_pin_candidate(raw_path: String) -> (String, String) {
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("update.exe"))
             .unwrap_or(false);
-        if args.is_none() && !is_update_stub && Path::new(&target).exists() {
+        if args.is_none()
+            && !is_update_stub
+            && !crate::platform::shortcut_has_custom_working_dir(&raw_path, &target)
+            && Path::new(&target).exists()
+        {
             let name = friendly_app_name(&target, &fallback_name);
             return (name, target);
         }

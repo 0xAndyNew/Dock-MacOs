@@ -236,3 +236,39 @@ fn instant_startup_xml_and_reboot_taskbar_preservation_policy() {
     assert!(xml.contains("Xuân &amp; Hiếu"));
     assert!(xml.contains("MacDock.exe&quot;</Command>"));
 }
+
+#[test]
+fn launch_working_dir_and_tray_utility_classification_prevent_app_hangs() {
+    use macdock::platform::infer_launch_working_dir;
+    use macdock::platform::tray_bridge::{
+        can_safely_wake_by_relaunch, is_tray_only_single_instance_utility,
+    };
+
+    // URIs and `.lnk` shortcuts must return None so Windows Shell honors shortcut `Start in`
+    assert_eq!(infer_launch_working_dir("ms-settings:"), None);
+    assert_eq!(infer_launch_working_dir(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"), None);
+    assert_eq!(
+        infer_launch_working_dir(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Riot Games\LMHT.lnk"),
+        None
+    );
+    // Existing `.exe` files must resolve to their parent directory (never System32/Downloads!)
+    let notepad_dir = infer_launch_working_dir(r"C:\Windows\System32\notepad.exe");
+    assert_eq!(notepad_dir.as_deref(), Some(r"C:\Windows\System32"));
+
+    // Classic tray-only utilities stay protected against duplicate-instance warning dialogs
+    assert!(is_tray_only_single_instance_utility(r"C:\Tools\UniKeyNT.exe"));
+    assert!(is_tray_only_single_instance_utility(r"C:\Apps\EVKey64.exe"));
+    assert!(is_tray_only_single_instance_utility(r"C:\Program Files (x86)\Skillbrains\lightshot\Lightshot.exe"));
+    assert!(is_tray_only_single_instance_utility(r"C:\Apps\KeePass.exe"));
+    assert!(is_tray_only_single_instance_utility(r"C:\Program Files (x86)\Internet Download Manager\IDMan.exe"));
+
+    // Regular desktop apps (Telegram Qt6, Zalo, Chrome, CA PAM Client, Riot, Antigravity)
+    // must NEVER be intercepted as tray-only utilities or poked via raw SW_SHOW on SW_HIDE HWNDs
+    assert!(!is_tray_only_single_instance_utility(r"C:\Users\Demo\AppData\Roaming\Telegram Desktop\Telegram.exe"));
+    assert!(!is_tray_only_single_instance_utility(r"C:\Users\Demo\AppData\Local\Programs\Zalo\Zalo.exe"));
+    assert!(!is_tray_only_single_instance_utility(r"C:\Users\Demo\CA PAM Client\CAPAMClient.exe"));
+    assert!(!is_tray_only_single_instance_utility(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+    assert!(!is_tray_only_single_instance_utility(r"C:\LMHT\Riot Games\Riot Client\RiotClientElectron\Riot Client.exe"));
+    assert!(can_safely_wake_by_relaunch(r"C:\Users\Demo\CA PAM Client\CAPAMClient.exe"));
+    assert!(can_safely_wake_by_relaunch(r"C:\Program Files (x86)\Garena\Garena\Garena.exe"));
+}
