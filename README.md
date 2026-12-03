@@ -7,7 +7,11 @@
 
 **MacDock** là thanh Dock chuẩn macOS viết hoàn toàn bằng **Pure Rust** (Win32 + `Windows.UI.Composition` + Direct2D + DirectWrite + DWM) thay thế mượt mà thanh Taskbar mặc định của Windows 11 với kính mờ **Liquid Glass**, phóng đại mượt 120–240Hz, **Spotlight Search** và hiệu ứng thu phóng **macOS Genie** chạy 100% trên GPU.
 
----
+---<img width="1918" height="1079" alt="image" src="https://github.com/user-attachments/assets/28a39da5-32a8-4e9c-abeb-259be34a436f" />
+<img width="1919" height="1075" alt="image" src="https://github.com/user-attachments/assets/c34f6836-c54b-49f3-951f-de1179f81be6" />
+
+
+
 
 ## Tải về & Cài đặt nhanh
 
