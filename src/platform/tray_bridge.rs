@@ -19,8 +19,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     SetForegroundWindow, ShowWindow, SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE,
     GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW,
@@ -255,6 +255,68 @@ pub fn is_non_tray_uia_button(
     false
 }
 
+/// Picks a clean app label for System Tray grid items.
+/// Rejects instructional tooltip strings like `"Click to toggle Vietnamese mode"` (UniKey)
+/// in favor of the executable's clean friendly name (`"UniKey"`).
+pub fn clean_tray_display_name(raw_tooltip: Option<&str>, exe_path: &str, fname: &str) -> String {
+    let first_line = raw_tooltip
+        .and_then(|t| t.lines().next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    if let Some(line) = first_line {
+        let lower = line.to_ascii_lowercase();
+        let is_instruction = lower.starts_with("click ")
+            || lower.starts_with("left click")
+            || lower.starts_with("right click")
+            || lower.starts_with("double click")
+            || lower.starts_with("press ")
+            || lower.starts_with("nhấn ")
+            || lower.starts_with("bấm ");
+        if !is_instruction {
+            return line.to_string();
+        }
+    }
+    friendly_app_name(exe_path, fname)
+}
+
+/// Returns `true` ONLY for running apps that safely bring their existing window to front when
+/// their executable is re-invoked (single-instance wake). Returns `false` for tray-only utilities
+/// like UniKey, EVKey, Lightshot, Greenshot, KeePass, IDM, AutoHotkey, etc. that would show an
+/// annoying `"A previous instance is already running"` warning dialog if re-launched!
+pub fn can_safely_wake_by_relaunch(exe_path: &str) -> bool {
+    let stem = Path::new(exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "discord"
+            | "telegram"
+            | "zalo"
+            | "fptchat"
+            | "slack"
+            | "spotify"
+            | "teams"
+            | "ms-teams"
+            | "outlook"
+            | "olk"
+            | "code"
+            | "antigravity"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "steam"
+            | "epicgameslauncher"
+            | "whatsapp"
+            | "viber"
+            | "notion"
+            | "obsidian"
+    )
+}
+
 fn format_tooltip_full(raw: &str) -> String {
     let lines: Vec<&str> = raw
         .lines()
@@ -329,14 +391,11 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
                                 let exe_key = real_exe.to_ascii_lowercase();
                                 if seen_exes.insert(exe_key) {
                                     let raw_tooltip = query_reg_string(sub_key, "InitialTooltip");
-                                    let first_line = raw_tooltip
-                                        .as_deref()
-                                        .and_then(|t| t.lines().next())
-                                        .map(str::trim)
-                                        .filter(|t| !t.is_empty())
-                                        .map(str::to_string);
-                                    let display_name = first_line
-                                        .unwrap_or_else(|| friendly_app_name(real_exe, &fname));
+                                    let display_name = clean_tray_display_name(
+                                        raw_tooltip.as_deref(),
+                                        real_exe,
+                                        &fname,
+                                    );
                                     let full_tooltip = raw_tooltip
                                         .as_deref()
                                         .map(format_tooltip_full)
@@ -489,6 +548,87 @@ pub fn list_tray_icons() -> Vec<TrayAppItem> {
         it.index = idx;
     }
     items
+}
+
+/// Invokes (clicks) a UIA tray button matching `item` across all Windows tray host windows
+/// (both the main taskbar tray AND Windows 11's hidden overflow flyout!).
+fn invoke_tray_icon_matching(item: &TrayAppItem, host_classes: &[&str]) -> bool {
+    let exe_stem = Path::new(&item.exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name_l = item.name.trim().to_ascii_lowercase();
+    let tip_first_l = item
+        .tooltip
+        .split(" — ")
+        .next()
+        .unwrap_or(&item.tooltip)
+        .trim()
+        .to_ascii_lowercase();
+    let uia_exact = item.uia_name.as_deref().unwrap_or("");
+
+    unsafe {
+        let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &windows::core::VARIANT::from(UIA_ButtonControlTypeId.0),
+        ) else {
+            return false;
+        };
+
+        for &cls_name in host_classes {
+            let cls = to_wide(cls_name);
+            let Ok(tray_hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
+                continue;
+            };
+            if tray_hwnd.0.is_null() {
+                continue;
+            }
+            let Ok(root) = uia.ElementFromHandle(tray_hwnd) else {
+                continue;
+            };
+            let Ok(found) = root.FindAll(TreeScope_Descendants, &cond) else {
+                continue;
+            };
+            let is_overflow = cls_name != "Shell_TrayWnd";
+            let count = found.Length().unwrap_or(0);
+            for i in 0..count {
+                let Ok(el) = found.GetElement(i) else { continue };
+                let raw_name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                let aid = el
+                    .CurrentAutomationId()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let el_cls = el
+                    .CurrentClassName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if is_non_tray_uia_button(&raw_name, &aid, &el_cls, is_overflow) {
+                    continue;
+                }
+                let raw_l = raw_name.trim().to_ascii_lowercase();
+                let matched = (!uia_exact.is_empty() && raw_name == uia_exact)
+                    || (!name_l.is_empty() && (raw_l == name_l || raw_l.contains(&name_l)))
+                    || (tip_first_l.len() >= 4 && raw_l.contains(&tip_first_l))
+                    || (exe_stem.len() >= 3 && raw_l.contains(&exe_stem));
+                if matched {
+                    if let Ok(pattern) =
+                        el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    {
+                        if pattern.Invoke().is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Invokes (clicks) a UIA tray button by exact name across all Windows tray host windows.
@@ -717,39 +857,6 @@ pub fn find_best_app_window_for_item(item: &TrayAppItem) -> Option<isize> {
     find_best_app_window_for_pids(&pids)
 }
 
-fn has_visible_window_for_pids(pids: &[u32]) -> bool {
-    if pids.is_empty() {
-        return false;
-    }
-    struct Ctx {
-        pid_set: HashSet<u32>,
-        found: bool,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Ctx);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if ctx.pid_set.contains(&pid)
-            && IsWindow(hwnd).as_bool()
-            && IsWindowVisible(hwnd).as_bool()
-            && !IsIconic(hwnd).as_bool()
-            && GetWindowTextLengthW(hwnd) > 0
-        {
-            ctx.found = true;
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let mut ctx = Ctx {
-        pid_set: pids.iter().copied().collect(),
-        found: false,
-    };
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
-    }
-    ctx.found
-}
-
 /// Reliably restores and focuses a real application window (even if it was both `SW_HIDE` and `SW_MINIMIZE` in the tray).
 fn restore_app_hwnd_reliably(hwnd_val: isize) -> bool {
     let hwnd = HWND(hwnd_val as *mut _);
@@ -781,9 +888,14 @@ fn restore_app_hwnd_reliably(hwnd_val: isize) -> bool {
 
 /// Activates/restores a System Tray application identically to Windows System Tray:
 /// 1) Finds and directly restores/unhides the app's real main window across ALL of its PIDs
-///    (works immediately for apps minimized to tray via `SW_HIDE` + `SW_MINIMIZE` like KeePass, EVKey, IDM, Zalo, Edge, Telegram, FxSound).
-/// 2) If the app destroyed its window when minimized to tray, invokes its live UIA tray icon and verifies a window appeared.
-/// 3) Falls back to waking the single-instance executable / Store AUMID so the running app brings its UI to front.
+///    (works immediately for apps minimized to tray via `SW_HIDE` + `SW_MINIMIZE` like KeePass, EVKey, IDM, Zalo, Telegram, FPT Chat).
+/// 2) Invokes the app's genuine Windows System Tray icon via UIA (and if hidden inside Windows 11's
+///    closed overflow chevron, briefly opens the overflow flyout to click the REAL tray button!).
+///    When UIA click succeeds (e.g. UniKey E/V toggle, Lightshot capture, OneDrive flyout), returns
+///    immediately and NEVER re-launches the `.exe`!
+/// 3) Only falls back to re-launching `.exe` for apps known to wake safely on re-launch; for
+///    single-instance tray utilities (UniKey, EVKey, Lightshot, etc.), opens the native Windows tray
+///    overflow cleanly instead of triggering `"A previous instance is already running"`!
 pub fn activate_tray_item(item: &TrayAppItem) -> bool {
     let pids = find_all_pids_for_tray_item(item);
 
@@ -794,29 +906,43 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
         }
     }
 
-    // 2. Try native UIA tray button invoke and verify it actually woke/focused a window
-    let fg_before = unsafe { GetForegroundWindow().0 as isize };
-    let invoked = item
-        .uia_name
-        .as_deref()
-        .map(invoke_tray_icon)
-        .unwrap_or(false)
-        || invoke_tray_icon(&item.name);
-    if invoked {
-        std::thread::sleep(std::time::Duration::from_millis(90));
-        let fg_after = unsafe { GetForegroundWindow().0 as isize };
-        if fg_after != fg_before || has_visible_window_for_pids(&pids) {
+    // 2. Native UIA tray button click (main tray + currently open overflow)
+    if invoke_tray_icon_matching(item, &TRAY_HOST_CLASSES) {
+        return true;
+    }
+
+    // 2b. On Windows 11, hidden overflow icons live inside `TopLevelWindowForOverflowXamlIsland`
+    //     which only populates UIA buttons once the chevron is opened. Briefly open it and click
+    //     the real icon natively (fixes UniKey, Lightshot, OneDrive, FTMS with zero error popups!).
+    if invoke_tray_icon("System Tray Chevron") || invoke_tray_icon("Show hidden icons") {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if invoke_tray_icon_matching(
+            item,
+            &[
+                "TopLevelWindowForOverflowXamlIsland",
+                "NotifyIconOverflowWindow",
+                "Shell_TrayWnd",
+            ],
+        ) {
             return true;
         }
     }
 
-    // 3. Single-instance executable / AUMID wake (brings background apps like OneDrive, Discord, Zalo, KeePass, Riot, NVIDIA to front!)
+    // 3. Only re-launch an already-running process if it's known to safely wake its existing window
+    //    (or if no process is currently running at all). NEVER re-launch UniKey/Lightshot/EVKey!
     let aumid = pids.iter().find_map(|&p| query_process_aumid(p));
-    if !item.exe_path.is_empty() && (Path::new(&item.exe_path).exists() || aumid.is_some()) {
+    let safe_to_launch = pids.is_empty() || can_safely_wake_by_relaunch(&item.exe_path);
+    if safe_to_launch
+        && !item.exe_path.is_empty()
+        && (Path::new(&item.exe_path).exists() || aumid.is_some())
+    {
         launch_app(&item.exe_path, None, aumid.as_deref());
         return true;
     }
-    invoked
+
+    // Safe fallback for single-instance tray-only utilities: show native Windows tray overflow
+    open_native_tray_overflow();
+    false
 }
 
 /// Triggers Windows' native System Tray overflow chevron (`Win + B` / UIA chevron invoke).

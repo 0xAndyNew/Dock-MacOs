@@ -61,6 +61,35 @@ fn tray_uia_filter_excludes_taskbar_pinned_buttons_and_keeps_real_tray_icons() {
 }
 
 #[test]
+fn tray_display_name_and_single_instance_relaunch_guard() {
+    use macdock::platform::tray_bridge::{can_safely_wake_by_relaunch, clean_tray_display_name};
+
+    // Instructional tooltips like UniKey's "Click to toggle Vietnamese mode" must become "UniKey"
+    assert_eq!(
+        clean_tray_display_name(
+            Some("Click to toggle Vietnamese mode"),
+            r"C:\Tools\UniKeyNT.exe",
+            "unikeynt.exe"
+        ),
+        "UniKey"
+    );
+    assert_eq!(
+        clean_tray_display_name(Some("KeePass 2"), r"C:\Apps\KeePass.exe", "keepass.exe"),
+        "KeePass 2"
+    );
+
+    // Single-instance tray utilities must NEVER be re-launched while already running
+    assert!(!can_safely_wake_by_relaunch(r"C:\Tools\UniKeyNT.exe"));
+    assert!(!can_safely_wake_by_relaunch(r"C:\Apps\EVKey64.exe"));
+    assert!(!can_safely_wake_by_relaunch(r"C:\Program Files (x86)\Skillbrains\lightshot\Lightshot.exe"));
+    assert!(!can_safely_wake_by_relaunch(r"C:\Apps\KeePass.exe"));
+
+    // Multi-window / wake-on-launch apps remain allowed
+    assert!(can_safely_wake_by_relaunch(r"C:\Users\Demo\AppData\Local\Programs\Zalo\Zalo.exe"));
+    assert!(can_safely_wake_by_relaunch(r"C:\Users\Demo\AppData\Roaming\Telegram Desktop\Telegram.exe"));
+}
+
+#[test]
 fn tray_restore_window_scorer_picks_real_hidden_main_windows_not_ime_helpers() {
     use macdock::platform::tray_bridge::score_tray_restore_window;
     use macdock::platform::RectI;

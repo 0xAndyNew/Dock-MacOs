@@ -125,7 +125,10 @@ pub struct DockApp {
     pending_window_refresh: bool,
     fullscreen_suppressed: bool,
     input_hwnd_hidden: bool,
-    recent_dock_minimized: Option<(isize, Instant)>,
+    /// `(hwnd, slot_idx, whole_rect, visible_rect, when)` recorded when a Dock click requests minimize.
+    /// Genie ONLY launches once Windows confirms minimize via `EVENT_SYSTEM_MINIMIZESTART` (exact Muelle!),
+    /// so an app that refuses/blocks minimizing NEVER plays a fake Genie animation!
+    pending_dock_minimizes: Vec<(isize, usize, RectI, RectI, Instant)>,
     calmed_windows: Vec<isize>,
     startup_guard_until: Instant,
 }
@@ -290,7 +293,7 @@ impl DockApp {
                 pending_window_refresh: false,
                 fullscreen_suppressed: false,
                 input_hwnd_hidden: false,
-                recent_dock_minimized: None,
+                pending_dock_minimizes: Vec::new(),
                 calmed_windows: Vec::new(),
                 startup_guard_until: Instant::now() + Duration::from_secs(12),
             });
@@ -2824,8 +2827,12 @@ impl DockApp {
             }
             self.pending_window_refresh = true;
         } else if is_foreground {
-            // Clicking the currently focused frontmost app minimizes it smoothly into its Dock icon!
-            let mut started_genie = false;
+            // Clicking the currently focused frontmost app minimizes ALL of its visible windows!
+            // Record pre-minimize rects & Dock slot FIRST, then request real minimize; Genie ONLY
+            // launches when Windows confirms `EVENT_SYSTEM_MINIMIZESTART` (exact Muelle design:
+            // never plays a fake Genie if a window on any monitor refuses/blocks minimizing!).
+            self.pending_dock_minimizes
+                .retain(|(_, _, _, _, at)| at.elapsed().as_millis() < 1000);
             for w in windows {
                 if is_window_valid_live(w.hwnd) && !is_window_minimized_live(w.hwnd) {
                     let rects = get_window_flight_rects(w.hwnd).or_else(|| {
@@ -2835,45 +2842,20 @@ impl DockApp {
                             .copied()
                             .map(|r| (r, r))
                     });
-                    if let Some((_, vis)) = rects {
+                    if let Some((whole, vis)) = rects {
                         if vis.width() > 40 && vis.height() > 40 {
                             self.state.last_window_rects.insert(w.hwnd, vis);
                         }
+                        self.pending_dock_minimizes.retain(|(h, _, _, _, _)| *h != w.hwnd);
+                        self.pending_dock_minimizes
+                            .push((w.hwnd, slot_idx, whole, vis, Instant::now()));
                     }
-
-                    if self.state.config.window_zoom_animation && !started_genie {
-                        if let Some((whole, vis)) = rects {
-                            let (dx, dy) = self.slot_screen_center(slot_idx);
-                            let dock_mon = self.state.active_monitor();
-                            let win_mon_bounds = self.monitor_bounds_for_rect(vis);
-                            let icon_px =
-                                (self.state.config.icon_size * self.dpi_scale).round() as i32;
-                            set_dwm_transitions_disabled(w.hwnd, true);
-                            if self.zoom_animator.start_minimize(
-                                w.hwnd,
-                                whole,
-                                vis,
-                                dx,
-                                dy,
-                                icon_px,
-                                win_mon_bounds,
-                                dock_mon.bounds,
-                                self.state.config.position,
-                                Some(self.visual_hwnd),
-                                speed,
-                            ) {
-                                self.recent_dock_minimized = Some((w.hwnd, Instant::now()));
-                                self.set_high_fps(true);
-                                started_genie = true;
-                            } else {
-                                set_dwm_transitions_disabled(w.hwnd, false);
-                            }
-                        }
-                    }
-                    minimize_window(w.hwnd);
+                    set_dwm_transitions_disabled(w.hwnd, true);
+                    let _ = minimize_window(w.hwnd);
                 }
             }
             self.pending_window_refresh = true;
+            self.set_high_fps(true);
         } else {
             // App is visible in the background -> bring cleanly to front!
             focus_app_windows(&live_hwnds);
@@ -2883,12 +2865,27 @@ impl DockApp {
 
     fn on_win_event(&mut self, event: u32, hwnd_val: isize) {
         if event == EVENT_SYSTEM_MINIMIZESTART && hwnd_val != 0 {
-            // Skip duplicate Genie flight if we JUST started it from a Dock click!
-            let just_started_by_dock = self
-                .recent_dock_minimized
-                .map_or(false, |(h, at)| h == hwnd_val && at.elapsed().as_millis() < 600);
-            if !just_started_by_dock && self.state.config.window_zoom_animation {
-                if let Some(cached_rect) = self.state.last_window_rects.get(&hwnd_val).copied() {
+            if self.state.config.window_zoom_animation {
+                // Exact Muelle event-driven Genie: ONLY runs once Windows confirms real minimize!
+                self.pending_dock_minimizes
+                    .retain(|(_, _, _, _, at)| at.elapsed().as_millis() < 1000);
+                let pending = self
+                    .pending_dock_minimizes
+                    .iter()
+                    .position(|(h, _, _, _, _)| *h == hwnd_val)
+                    .map(|idx| self.pending_dock_minimizes.remove(idx));
+
+                let (target_slot, whole_rect, vis_rect) = if let Some((_, sidx, whole, vis, _)) =
+                    pending
+                {
+                    let slot = if !self.state.config.show_minimized_windows {
+                        Some(sidx)
+                    } else {
+                        None
+                    };
+                    (slot, Some(whole), Some(vis))
+                } else {
+                    let cached = self.state.last_window_rects.get(&hwnd_val).copied();
                     let app_slot = if !self.state.config.show_minimized_windows {
                         self.state.slots.iter().position(|s| match s {
                             DockSlotItem::PinnedApp { windows, .. }
@@ -2900,7 +2897,11 @@ impl DockApp {
                     } else {
                         None
                     };
-                    let target_slot = app_slot.unwrap_or_else(|| {
+                    (app_slot, cached, cached)
+                };
+
+                if let (Some(whole), Some(vis)) = (whole_rect, vis_rect) {
+                    let slot = target_slot.unwrap_or_else(|| {
                         self.state
                             .slots
                             .iter()
@@ -2909,15 +2910,15 @@ impl DockApp {
                             })
                             .unwrap_or(self.state.slots.len().saturating_sub(2))
                     });
-                    let (dx, dy) = self.slot_screen_center(target_slot);
+                    let (dx, dy) = self.slot_screen_center(slot);
                     let dock_mon = self.state.active_monitor();
-                    let win_mon_bounds = self.monitor_bounds_for_rect(cached_rect);
+                    let win_mon_bounds = self.monitor_bounds_for_rect(vis);
                     let icon_px = (self.state.config.icon_size * self.dpi_scale).round() as i32;
                     set_dwm_transitions_disabled(hwnd_val, true);
-                    if !self.zoom_animator.start_minimize(
+                    let _ = self.zoom_animator.start_minimize(
                         hwnd_val,
-                        cached_rect,
-                        cached_rect,
+                        whole,
+                        vis,
                         dx,
                         dy,
                         icon_px,
@@ -2926,9 +2927,7 @@ impl DockApp {
                         self.state.config.position,
                         Some(self.visual_hwnd),
                         self.state.config.genie_speed_secs,
-                    ) {
-                        set_dwm_transitions_disabled(hwnd_val, false);
-                    }
+                    );
                 }
             }
         }

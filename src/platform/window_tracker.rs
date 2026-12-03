@@ -29,9 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW, SC_MINIMIZE, SW_FORCEMINIMIZE, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -92,6 +92,11 @@ pub fn friendly_app_name(exe_path: &str, fallback_title: &str) -> String {
         "zalo" => "Zalo".into(),
         "telegram" => "Telegram".into(),
         "slack" => "Slack".into(),
+        "unikeynt" | "unikey" => "UniKey".into(),
+        "evkey64" | "evkey32" | "evkey" => "EVKey".into(),
+        "lightshot" => "Lightshot".into(),
+        "onedrive" => "OneDrive".into(),
+        "keepass" => "KeePass".into(),
         "winword" => "Microsoft Word".into(),
         "excel" => "Microsoft Excel".into(),
         "powerpnt" => "PowerPoint".into(),
@@ -807,12 +812,42 @@ pub fn focus_app_windows(hwnds: &[isize]) {
     focus_window(best);
 }
 
-pub fn minimize_window(hwnd_val: isize) {
+/// Minimizes a window reliably across all monitors & app frameworks (Win32, Electron, UWP, WPF).
+/// 1. Tries non-blocking `ShowWindowAsync(hwnd, SW_MINIMIZE)` first (preserves taskbar minimize
+///    without accidentally triggering "minimize to tray").
+/// 2. If `ShowWindowAsync` fails (e.g. UIPI / elevated app), returns `false` cleanly.
+/// 3. Spawns an 85ms fallback check: if a custom-frame / UWP / Electron app ignored `SW_MINIMIZE`
+///    and is still visible & non-iconic, sends `WM_SYSCOMMAND(SC_MINIMIZE)` (the exact message
+///    sent by clicking the window's `_` button!).
+pub fn minimize_window(hwnd_val: isize) -> bool {
     let hwnd = HWND(hwnd_val as *mut _);
     unsafe {
-        if IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        {
+            return false;
         }
+        let queued = ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool();
+        if !queued {
+            // Try WM_SYSCOMMAND(SC_MINIMIZE) directly if ShowWindowAsync was declined
+            return PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0))
+                .is_ok();
+        }
+        // Background fallback for stubborn custom-chrome / UWP / multi-monitor apps that ignore SW_MINIMIZE:
+        // Tier 2 (+70ms): WM_SYSCOMMAND(SC_MINIMIZE) — exact titlebar `_` button message.
+        // Tier 3 (+140ms): SW_FORCEMINIMIZE — forces minimize if still visible & non-iconic.
+        std::thread::spawn(move || {
+            let h = HWND(hwnd_val as *mut _);
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+                let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+                {
+                    let _ = ShowWindowAsync(h, SW_FORCEMINIMIZE);
+                }
+            }
+        });
+        true
     }
 }
 

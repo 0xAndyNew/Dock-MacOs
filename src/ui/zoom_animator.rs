@@ -440,13 +440,15 @@ impl WindowZoomAnimator {
             thumbnail
         };
 
-        // Background capture thread: copies FULL native resolution off the UI thread!
+        // Background capture thread: wait 1 frame for DWM to composite the live stand-in thumbnail
+        // on the target monitor (primary OR secondary!), then copy FULL native resolution off UI thread!
         let visible_i = RectI::from(visible);
         let (sender, shot) = channel();
         let spawn = thread::Builder::new()
             .name("macdock-genie-capture".into())
             .spawn(move || {
                 let _permit = capture_permit;
+                thread::sleep(Duration::from_millis(16));
                 let captured = capture_screen_rect_full(visible_i).map(|img| {
                     let turned = turn.image(img);
                     Captured {
