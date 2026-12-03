@@ -22,6 +22,8 @@ impl Default for DockPosition {
 pub enum AutoHideMode {
     /// Always visible (optionally reserves screen work area)
     Never,
+    /// Pinned visible ONLY on the Windows Desktop (no visible app on this monitor); auto-hides whenever an app is open
+    DesktopOnly,
     /// Automatically hides whenever any non-minimized window overlaps the dock or enters fullscreen
     Intelligent,
     /// Always hidden until the cursor touches the screen edge

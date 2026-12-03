@@ -187,6 +187,7 @@ pub struct DockState {
 impl DockState {
     pub fn new(config: DockConfig) -> Self {
         let monitors = enumerate_monitors();
+        let primary_idx = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
         let dark_mode = resolve_dark_mode(config.theme);
         // Defer synchronous WLAN / Bluetooth / Audio / Recycle Bin queries until after the first
         // GPU frame renders so cold Windows logon displays the Dock immediately without blocking!
@@ -196,7 +197,7 @@ impl DockState {
         let mut state = Self {
             config,
             monitors,
-            active_monitor_idx: 0,
+            active_monitor_idx: primary_idx,
             windows: Vec::new(),
             foreground_app_name: "Finder".into(),
             foreground_hwnd: 0,
@@ -249,10 +250,19 @@ impl DockState {
             })
     }
 
+    pub fn primary_monitor_idx(&self) -> usize {
+        self.monitors
+            .iter()
+            .position(|m| m.is_primary)
+            .unwrap_or(0)
+    }
+
     pub fn refresh_monitors(&mut self) {
         self.monitors = enumerate_monitors();
-        if self.active_monitor_idx >= self.monitors.len() {
-            self.active_monitor_idx = 0;
+        if self.config.multi_monitor == crate::config::MultiMonitorMode::PrimaryOnly
+            || self.active_monitor_idx >= self.monitors.len()
+        {
+            self.active_monitor_idx = self.primary_monitor_idx();
         }
     }
 

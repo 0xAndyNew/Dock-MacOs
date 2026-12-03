@@ -674,6 +674,64 @@ pub fn is_any_fullscreen_game_foreground(monitors: &[MonitorInfo]) -> bool {
         .any(|m| is_fullscreen_game_on_monitor(m.bounds))
 }
 
+/// Checks whether ANY visible non-minimized user application window currently resides on `monitor_bounds`
+/// (used by `AutoHideMode::DesktopOnly`: Dock stays pinned on the clean Windows Desktop, and hides once any app is open on that monitor).
+pub fn any_visible_window_on_monitor(windows: &[TrackedWindow], monitor_bounds: RectI) -> bool {
+    for w in windows {
+        if w.is_minimized || w.rect.width() <= 0 || w.rect.height() <= 0 {
+            continue;
+        }
+        let cx = (w.rect.left + w.rect.right) / 2;
+        let cy = (w.rect.top + w.rect.bottom) / 2;
+        if monitor_bounds.contains(cx, cy) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast (< 0.01ms) LIVE check whether the current Win32 foreground window is a real user app on `monitor_bounds`.
+pub fn live_foreground_on_monitor(monitor_bounds: RectI) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null()
+            || !IsWindow(fg).as_bool()
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || is_window_cloaked(fg)
+        {
+            return false;
+        }
+        let own_pid = GetCurrentProcessId();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+        let cls = get_window_class(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+        ) {
+            return false;
+        }
+        let rect = get_extended_window_rect(fg);
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return false;
+        }
+        let cx = (rect.left + rect.right) / 2;
+        let cy = (rect.top + rect.bottom) / 2;
+        monitor_bounds.contains(cx, cy)
+    }
+}
+
 /// Checks if any visible non-minimized user window overlaps `dock_rect` OR is fullscreen on `monitor_bounds`.
 pub fn any_window_overlaps_or_fullscreen(
     windows: &[TrackedWindow],

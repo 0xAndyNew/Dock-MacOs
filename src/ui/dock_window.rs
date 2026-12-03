@@ -23,12 +23,13 @@ use crate::platform::tray_bridge::{
     quit_tray_item,
 };
 use crate::platform::window_tracker::{
-    any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
-    friendly_app_name, get_window_flight_rects, hide_app_windows,
+    any_visible_window_on_monitor, any_window_overlaps_or_fullscreen, focus_app_windows,
+    focus_window, force_quit_pids, friendly_app_name, get_window_flight_rects, hide_app_windows,
     is_any_fullscreen_game_foreground, is_fullscreen_game_on_monitor, is_group_foreground_live,
-    is_window_minimized_live, is_window_valid_live, live_foreground_overlaps_rect,
-    minimize_window, normalize_app_key, query_process_aumid, quit_app_windows,
-    set_dwm_transitions_disabled, show_app_windows, WinEventWatcher, WM_MACDOCK_WINEVENT,
+    is_window_minimized_live, is_window_valid_live, live_foreground_on_monitor,
+    live_foreground_overlaps_rect, minimize_window, normalize_app_key, query_process_aumid,
+    quit_app_windows, set_dwm_transitions_disabled, show_app_windows, WinEventWatcher,
+    WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
     copy_text_to_clipboard, launch_app, open_file_with_app, open_start_menu_reliable,
@@ -1168,6 +1169,15 @@ impl DockApp {
         let should_hide = match self.state.config.auto_hide {
             AutoHideMode::Never => false,
             AutoHideMode::Always => !keep_visible,
+            AutoHideMode::DesktopOnly => {
+                if keep_visible {
+                    false
+                } else {
+                    // Pinned visible on the clean Windows Desktop; hides automatically whenever ANY app window is open on this monitor!
+                    live_foreground_on_monitor(active_mon.bounds)
+                        || any_visible_window_on_monitor(&self.state.windows, active_mon.bounds)
+                }
+            }
             AutoHideMode::Intelligent => {
                 if keep_visible {
                     false
@@ -1967,11 +1977,20 @@ impl DockApp {
                 alt_destructive: false,
             }),
             ContextMenuEntry::Item(ContextMenuItem {
-                label: "Ghim cố định Dock (Always Show)".into(),
+                label: "Ghim cố định Dock (Luôn hiện)".into(),
                 alt_label: None,
                 command: UiCommand::SetAutoHide(AutoHideMode::Never),
                 alt_command: None,
                 checked: self.state.config.auto_hide == AutoHideMode::Never,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Ghim chỉ ở màn hình chính (Desktop)".into(),
+                alt_label: None,
+                command: UiCommand::SetAutoHide(AutoHideMode::DesktopOnly),
+                alt_command: None,
+                checked: self.state.config.auto_hide == AutoHideMode::DesktopOnly,
                 destructive: false,
                 alt_destructive: false,
             }),
@@ -1990,6 +2009,26 @@ impl DockApp {
                 command: UiCommand::SetAutoHide(AutoHideMode::Always),
                 alt_command: None,
                 checked: self.state.config.auto_hide == AutoHideMode::Always,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Header("Màn hình hiển thị".into()),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Chỉ ghim ở màn hình chính Windows".into(),
+                alt_label: None,
+                command: UiCommand::SetMultiMonitor(MultiMonitorMode::PrimaryOnly),
+                alt_command: None,
+                checked: self.state.config.multi_monitor == MultiMonitorMode::PrimaryOnly,
+                destructive: false,
+                alt_destructive: false,
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                label: "Theo chuột đa màn hình".into(),
+                alt_label: None,
+                command: UiCommand::SetMultiMonitor(MultiMonitorMode::FollowMouse),
+                alt_command: None,
+                checked: self.state.config.multi_monitor == MultiMonitorMode::FollowMouse,
                 destructive: false,
                 alt_destructive: false,
             }),
@@ -2471,7 +2510,8 @@ impl DockApp {
                 UiCommand::SetMultiMonitor(mm) => {
                     self.state.config.multi_monitor = mm;
                     if mm == MultiMonitorMode::PrimaryOnly {
-                        self.state.active_monitor_idx = 0;
+                        self.state.active_monitor_idx = self.state.primary_monitor_idx();
+                        self.state.monitor_switch_candidate = None;
                         self.relocate_dock_window();
                     }
                     save_needed = true;

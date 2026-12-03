@@ -49,6 +49,7 @@ enum SettingCtrl {
     PosBottom,
     PosLeft,
     PosRight,
+    HideDesktopOnly,
     HideIntelligent,
     HideAlways,
     HideNever,
@@ -463,7 +464,7 @@ impl SettingsWindow {
                     );
                     y += row_h;
 
-                    // 5. Dock Display (Pin / Auto-Hide)
+                    // 5. Dock Display (Pin / Desktop Only / Smart / Auto-Hide)
                     let r = draw_row_bg(y);
                     draw_label(r, "Dock Display (Ghim / Tự ẩn)");
                     draw_segmented(
@@ -472,9 +473,10 @@ impl SettingsWindow {
                         &mut self.hits,
                         r,
                         &[
-                            (SettingCtrl::HideNever, "Ghim cố định", self.cfg.auto_hide == AutoHideMode::Never),
-                            (SettingCtrl::HideIntelligent, "Tự ẩn Smart", self.cfg.auto_hide == AutoHideMode::Intelligent),
-                            (SettingCtrl::HideAlways, "Ẩn macOS", self.cfg.auto_hide == AutoHideMode::Always),
+                            (SettingCtrl::HideNever, "Luôn ghim", self.cfg.auto_hide == AutoHideMode::Never),
+                            (SettingCtrl::HideDesktopOnly, "Desktop", self.cfg.auto_hide == AutoHideMode::DesktopOnly),
+                            (SettingCtrl::HideIntelligent, "Smart", self.cfg.auto_hide == AutoHideMode::Intelligent),
+                            (SettingCtrl::HideAlways, "Ẩn", self.cfg.auto_hide == AutoHideMode::Always),
                         ],
                         accent,
                         fg,
@@ -483,15 +485,15 @@ impl SettingsWindow {
 
                     // 6. Multi-Monitor
                     let r = draw_row_bg(y);
-                    draw_label(r, "Multi-Monitor");
+                    draw_label(r, "Màn hình hiển thị (Monitor)");
                     draw_segmented(
                         &dc,
                         &self.pill_fmt,
                         &mut self.hits,
                         r,
                         &[
-                            (SettingCtrl::MultiFollow, "Follow Mouse", self.cfg.multi_monitor == MultiMonitorMode::FollowMouse),
-                            (SettingCtrl::MultiPrimary, "Primary", self.cfg.multi_monitor == MultiMonitorMode::PrimaryOnly),
+                            (SettingCtrl::MultiFollow, "Theo chuột", self.cfg.multi_monitor == MultiMonitorMode::FollowMouse),
+                            (SettingCtrl::MultiPrimary, "Chỉ màn chính", self.cfg.multi_monitor == MultiMonitorMode::PrimaryOnly),
                         ],
                         accent,
                         fg,
@@ -844,6 +846,10 @@ impl SettingsWindow {
                     SettingCtrl::PosRight => {
                         self.cfg.position = DockPosition::Right;
                         self.emit(UiCommand::SetPosition(DockPosition::Right));
+                    }
+                    SettingCtrl::HideDesktopOnly => {
+                        self.cfg.auto_hide = AutoHideMode::DesktopOnly;
+                        self.emit(UiCommand::SetAutoHide(AutoHideMode::DesktopOnly));
                     }
                     SettingCtrl::HideIntelligent => {
                         self.cfg.auto_hide = AutoHideMode::Intelligent;

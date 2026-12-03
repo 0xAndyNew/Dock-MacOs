@@ -193,3 +193,57 @@ fn fullscreen_game_classifier_distinguishes_games_from_maximized_apps() {
     let windowed = RectI::new(160, 90, 1760, 990);
     assert!(!is_borderless_fullscreen_window(windowed, mon, WS_POPUP, false, true));
 }
+
+#[test]
+fn desktop_only_pin_checks_windows_strictly_on_dock_monitor() {
+    use macdock::platform::window_tracker::any_visible_window_on_monitor;
+
+    let mon1 = RectI::new(0, 0, 1920, 1080);
+    let mon2 = RectI::new(1920, -43, 3840, 1037);
+
+    // App open on Monitor 2 should keep Dock pinned on Monitor 1's clean Desktop!
+    let app_on_mon2 = TrackedWindow {
+        hwnd: 10,
+        pid: 200,
+        title: "Chrome".into(),
+        exe_path: "chrome.exe".into(),
+        app_key: "chrome.exe".into(),
+        app_name: "Chrome".into(),
+        aumid: None,
+        is_minimized: false,
+        is_foreground: true,
+        rect: RectI::new(2000, 40, 3600, 900),
+    };
+    assert!(!any_visible_window_on_monitor(&[app_on_mon2.clone()], mon1));
+    assert!(any_visible_window_on_monitor(&[app_on_mon2], mon2));
+
+    // Even a small non-overlapping app on Monitor 1 hides the Dock in DesktopOnly mode!
+    let small_on_mon1 = TrackedWindow {
+        hwnd: 11,
+        pid: 201,
+        title: "Notepad".into(),
+        exe_path: "notepad.exe".into(),
+        app_key: "notepad.exe".into(),
+        app_name: "Notepad".into(),
+        aumid: None,
+        is_minimized: false,
+        is_foreground: true,
+        rect: RectI::new(300, 200, 900, 600),
+    };
+    assert!(any_visible_window_on_monitor(&[small_on_mon1], mon1));
+
+    // Minimized window on Monitor 1 leaves Desktop clean -> Dock stays pinned!
+    let min_on_mon1 = TrackedWindow {
+        hwnd: 12,
+        pid: 202,
+        title: "KeePass".into(),
+        exe_path: "keepass.exe".into(),
+        app_key: "keepass.exe".into(),
+        app_name: "KeePass".into(),
+        aumid: None,
+        is_minimized: true,
+        is_foreground: false,
+        rect: RectI::new(300, 200, 900, 600),
+    };
+    assert!(!any_visible_window_on_monitor(&[min_on_mon1], mon1));
+}
