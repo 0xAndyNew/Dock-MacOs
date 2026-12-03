@@ -19,7 +19,8 @@ use crate::platform::taskbar::{
     should_preserve_taskbar_on_exit, toggle_windows_taskbar, AppBarEdge, AppBarReservation,
 };
 use crate::platform::tray_bridge::{
-    activate_tray_item, force_quit_tray_item, invoke_tray_icon, quit_tray_item,
+    activate_running_tray_app_by_path, activate_tray_item, force_quit_tray_item, invoke_tray_icon,
+    quit_tray_item,
 };
 use crate::platform::window_tracker::{
     any_window_overlaps_or_fullscreen, focus_app_windows, focus_window, force_quit_pids,
@@ -1549,9 +1550,14 @@ impl DockApp {
             }
             DockSlotItem::PinnedApp { app, app_key, windows, .. } => {
                 if windows.is_empty() {
-                    self.state.start_launch_bounce(&app_key);
-                    self.set_high_fps(true);
-                    launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
+                    if !activate_running_tray_app_by_path(&app.path) {
+                        self.state.start_launch_bounce(&app_key);
+                        self.set_high_fps(true);
+                        launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
+                    } else {
+                        self.pending_window_refresh = true;
+                        self.set_high_fps(true);
+                    }
                 } else {
                     self.activate_or_toggle_app_windows(hidx, &windows);
                 }

@@ -143,6 +143,20 @@ fn tray_restore_window_scorer_picks_real_hidden_main_windows_not_ime_helpers() {
         RectI::new(120, 80, 960, 720),
     );
     assert!(visible_main > hidden_main);
+
+    // Owned hidden Win32 dialog (e.g. UniKey's `#32770` Control Panel) MUST remain restorable
+    // while still ranking below an unowned main window!
+    let unikey_dialog = score_tray_restore_window(
+        "UniKey 4.6 RC2",
+        "#32770",
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        true,
+        false,
+        RectI::new(200, 200, 620, 480),
+    );
+    assert!(unikey_dialog.is_some());
+    assert!(hidden_main > unikey_dialog);
 }
 
 #[test]

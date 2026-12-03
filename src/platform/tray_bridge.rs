@@ -17,7 +17,9 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
     UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_B, VK_CONTROL, VK_F5, VK_LWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
@@ -631,8 +633,68 @@ fn invoke_tray_icon_matching(item: &TrayAppItem, host_classes: &[&str]) -> bool 
     false
 }
 
-/// Invokes (clicks) a UIA tray button by exact name across all Windows tray host windows.
+/// Case-insensitively invokes Windows 11/10's System Tray overflow chevron button
+/// (`"Show Hidden Icons"`, `"System Tray Chevron"`, `"Hiển thị biểu tượng ẩn"`, etc.)
+/// even when the native taskbar (`Shell_TrayWnd`) is ghosted by MacDock.
+pub fn invoke_tray_chevron() -> bool {
+    unsafe {
+        let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &windows::core::VARIANT::from(UIA_ButtonControlTypeId.0),
+        ) else {
+            return false;
+        };
+        let cls = to_wide("Shell_TrayWnd");
+        let Ok(tray_hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        if tray_hwnd.0.is_null() {
+            return false;
+        }
+        let Ok(root) = uia.ElementFromHandle(tray_hwnd) else {
+            return false;
+        };
+        let Ok(found) = root.FindAll(TreeScope_Descendants, &cond) else {
+            return false;
+        };
+        let count = found.Length().unwrap_or(0);
+        for i in 0..count {
+            let Ok(el) = found.GetElement(i) else { continue };
+            let name_l = el
+                .CurrentName()
+                .map(|b| b.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let aid_l = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_chevron = name_l.contains("chevron")
+                || name_l.contains("hidden icons")
+                || name_l.contains("biểu tượng ẩn")
+                || name_l.contains("notification chevron")
+                || aid_l == "systemtraychevron";
+            if is_chevron {
+                if let Ok(pattern) =
+                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    if pattern.Invoke().is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Invokes (clicks) a UIA tray button by exact (case-insensitive) name across all Windows tray host windows.
 pub fn invoke_tray_icon(target_name: &str) -> bool {
+    let target_l = target_name.trim().to_ascii_lowercase();
     unsafe {
         let Ok(uia) =
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
@@ -664,7 +726,7 @@ pub fn invoke_tray_icon(target_name: &str) -> bool {
             for i in 0..count {
                 if let Ok(el) = found.GetElement(i) {
                     let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                    if name == target_name {
+                    if name.trim().to_ascii_lowercase() == target_l {
                         if let Ok(pattern) = el
                             .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                         {
@@ -698,9 +760,6 @@ pub fn score_tray_restore_window(
     const WS_MINIMIZEBOX_MASK: u32 = 0x0002_0000;
 
     if (style & WS_CHILD_MASK) != 0 {
-        return None;
-    }
-    if has_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
         return None;
     }
 
@@ -765,6 +824,11 @@ pub fn score_tray_restore_window(
     }
     if normal_rect.width() >= 240 && normal_rect.height() >= 160 {
         score += 30;
+    }
+    // Owned dialog windows (e.g. UniKey's `#32770` Control Panel owned by a hidden tray owner window!)
+    // remain restorable if no unowned main window exists, while unowned main windows still outscore them!
+    if has_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        score -= 40;
     }
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
         score -= 80;
@@ -898,12 +962,29 @@ fn restore_app_hwnd_reliably(hwnd_val: isize) -> bool {
 ///    overflow cleanly instead of triggering `"A previous instance is already running"`!
 pub fn activate_tray_item(item: &TrayAppItem) -> bool {
     let pids = find_all_pids_for_tray_item(item);
+    let exe_stem = Path::new(&item.exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
-    // 1. Direct restore of real main application window (visible OR tray-hidden!)
+    // 1. Direct restore of real main application window (visible, minimized, OR tray-hidden,
+    //    including owned Win32 dialogs like UniKey's `#32770` Control Panel!)
     if let Some(hwnd_val) = find_best_app_window_for_pids(&pids) {
         if restore_app_hwnd_reliably(hwnd_val) {
             return true;
         }
+    }
+
+    // 1b. UniKey special fallback: if UniKey's Control Panel dialog hasn't been created yet
+    //     (or UniKey runs elevated), UniKey's official built-in hotkey `Ctrl + Shift + F5`
+    //     immediately opens the UniKey Control Panel window!
+    if exe_stem.starts_with("unikey") && !pids.is_empty() {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            send_key_chord(&[VK_CONTROL, VK_SHIFT, VK_F5]);
+        });
+        return true;
     }
 
     // 2. Native UIA tray button click (main tray + currently open overflow)
@@ -913,9 +994,9 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
 
     // 2b. On Windows 11, hidden overflow icons live inside `TopLevelWindowForOverflowXamlIsland`
     //     which only populates UIA buttons once the chevron is opened. Briefly open it and click
-    //     the real icon natively (fixes UniKey, Lightshot, OneDrive, FTMS with zero error popups!).
-    if invoke_tray_icon("System Tray Chevron") || invoke_tray_icon("Show hidden icons") {
-        std::thread::sleep(std::time::Duration::from_millis(120));
+    //     the real icon natively (fixes Lightshot, OneDrive, FTMS with zero error popups!).
+    if invoke_tray_chevron() {
+        std::thread::sleep(std::time::Duration::from_millis(140));
         if invoke_tray_icon_matching(
             item,
             &[
@@ -945,9 +1026,40 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
     false
 }
 
-/// Triggers Windows' native System Tray overflow chevron (`Win + B` / UIA chevron invoke).
+/// Checks if a pinned Dock executable (e.g. UniKey, EVKey, Lightshot, KeePass, Zalo) is ALREADY
+/// running hidden in the System Tray; if so, wakes/restores it cleanly instead of launching a
+/// duplicate `.exe` instance!
+pub fn activate_running_tray_app_by_path(exe_path: &str) -> bool {
+    let fname = Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname.is_empty() || !fname.ends_with(".exe") || is_ignored_system_tray_exe(&fname) {
+        return false;
+    }
+    let running = enumerate_running_process_map();
+    let Some((real_exe, pids)) = running.get(&fname) else {
+        return false;
+    };
+    let Some(&primary_pid) = pids.first() else {
+        return false;
+    };
+    let item = TrayAppItem {
+        name: friendly_app_name(real_exe, &fname),
+        tooltip: friendly_app_name(real_exe, &fname),
+        exe_path: real_exe.clone(),
+        pid: primary_pid,
+        uia_name: None,
+        is_hidden_overflow: true,
+        index: 0,
+    };
+    activate_tray_item(&item)
+}
+
+/// Triggers Windows' native System Tray overflow chevron (`Show Hidden Icons` UIA chevron / `Win + B`).
 pub fn open_native_tray_overflow() {
-    if invoke_tray_icon("System Tray Chevron") || invoke_tray_icon("Show hidden icons") {
+    if invoke_tray_chevron() {
         return;
     }
     send_key_chord(&[VK_LWIN, VK_B]);
