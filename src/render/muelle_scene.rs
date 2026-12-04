@@ -103,7 +103,7 @@ pub struct MuelleScene {
     visual_hwnd: HWND,
     compositor: Compositor,
     graphics: CompositionGraphicsDevice,
-    target: Option<DesktopWindowTarget>,
+    _target: DesktopWindowTarget,
     root: ContainerVisual,
 
     // Glass plate layers
@@ -222,7 +222,7 @@ impl MuelleScene {
             visual_hwnd,
             compositor,
             graphics,
-            target: Some(target),
+            _target: target,
             root,
             shadow_host,
             shadow,
@@ -253,14 +253,9 @@ impl MuelleScene {
         Ok(scene)
     }
 
-    /// Forces Windows 11 DWM to re-bind `DWMWA_USE_HOSTBACKDROPBRUSH`, the `DesktopWindowTarget`,
-    /// and a fresh `HostBackdropBrush` on `visual_hwnd`.
-    ///
-    /// Prevents the notorious Windows 11 "solid black glass pill" that occurs when:
-    /// - MacDock auto-starts simultaneously with `explorer.exe` during the Winlogon -> Desktop transition
-    /// - DWM resets after Sleep/Resume, Lock/Unlock, RDP reconnect, or Explorer restart
-    /// - The Dock moves across monitors driven by different GPUs (e.g. Intel UHD + NVIDIA)
-    /// - Windows Transparency effects or Energy Saver toggles on/off
+    /// Forces Windows 11 DWM to re-bind `DWMWA_USE_HOSTBACKDROPBRUSH` and a fresh
+    /// `HostBackdropBrush` on `visual_hwnd` WITHOUT ever closing `DesktopWindowTarget`
+    /// (Windows forbids creating a second `DesktopWindowTarget` on the same HWND!).
     pub fn refresh_backdrop(&mut self) {
         let glass_enabled = is_windows_transparency_enabled();
         self.cur_glass_enabled = glass_enabled;
@@ -291,20 +286,6 @@ impl MuelleScene {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
             let _ = DwmFlush();
-        }
-
-        // Re-bind DesktopWindowTarget cleanly (keeps the entire visual tree & cached icon brushes intact)
-        if let Ok(desktop_interop) = self.compositor.cast::<ICompositorDesktopInterop>() {
-            if let Some(old_target) = self.target.take() {
-                let _ = old_target.Close();
-                drop(old_target);
-            }
-            if let Ok(new_target) =
-                unsafe { desktop_interop.CreateDesktopWindowTarget(self.visual_hwnd, true) }
-            {
-                let _ = new_target.SetRoot(&self.root);
-                self.target = Some(new_target);
-            }
         }
 
         let _ = self.rebuild_material(self.cur_material, self.cur_dark, self.cur_pos);

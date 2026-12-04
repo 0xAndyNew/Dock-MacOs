@@ -17,7 +17,7 @@
 
 Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github.com/0xAndyNew/Dock-MacOs/releases/latest)**:
 
-1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.17`).
+1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.18`).
 2. Nhấn đúp để cài đặt (tự cài vào `%LOCALAPPDATA%\Programs\MacDock`, tạo shortcut Desktop / Start Menu, tùy chọn tự khởi động cùng Windows và hỗ trợ gỡ cài đặt chuẩn trong *Settings → Apps*).
 3. Không cần cài thêm Visual C++ Redistributable hay runtime ngoài.
 
