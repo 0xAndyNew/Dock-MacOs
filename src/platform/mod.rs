@@ -128,6 +128,52 @@ pub unsafe fn from_pwstr(ptr: PWSTR) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr.0, len))
 }
 
+/// Returns `true` when Windows 11 desktop glass transparency is active:
+/// "Transparency effects" (`EnableTransparency`) is ON and Energy Saver is OFF.
+/// When `false`, `HostBackdropBrush` renders solid black on Windows 11, so the Dock
+/// must draw clean solid light/dark glass instead of attaching a host backdrop brush.
+pub fn is_windows_transparency_enabled() -> bool {
+    unsafe {
+        // Check Windows Energy Saver / Battery Saver (`SystemStatusFlag & 1`)
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut pwr = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut pwr).is_ok() && (pwr.SystemStatusFlag & 1) != 0 {
+            return false;
+        }
+
+        // Check Settings -> Personalization -> Colors -> Transparency effects
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let value_name = to_wide("EnableTransparency");
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let mut data: u32 = 1;
+            let mut data_size = std::mem::size_of::<u32>() as u32;
+            let mut reg_type = REG_DWORD;
+            let res = RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(&mut data as *mut u32 as *mut u8),
+                Some(&mut data_size),
+            );
+            let _ = RegCloseKey(hkey);
+            if res.is_ok() {
+                return data != 0;
+            }
+        }
+    }
+    true
+}
+
 /// Returns `true` when Windows is currently set to Dark Mode.
 pub fn is_windows_dark_mode() -> bool {
     unsafe {

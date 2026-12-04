@@ -8,7 +8,7 @@
 use crate::config::{DockPosition, GlassMaterial};
 use crate::physics::magnification::{ComputedSlot, DockLayoutResult, SlotKind};
 use crate::platform::icon_extractor::IconImage;
-use crate::platform::to_wide;
+use crate::platform::{is_windows_transparency_enabled, to_wide};
 use crate::render::muelle_surface::MuellePalette;
 use crate::render::GpuContext;
 use std::collections::HashMap;
@@ -37,10 +37,13 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 const fn color_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -97,9 +100,10 @@ pub struct ScenePillDips {
 
 /// Pure `Windows.UI.Composition` Muelle Dock Scene.
 pub struct MuelleScene {
+    visual_hwnd: HWND,
     compositor: Compositor,
     graphics: CompositionGraphicsDevice,
-    _target: DesktopWindowTarget,
+    target: Option<DesktopWindowTarget>,
     root: ContainerVisual,
 
     // Glass plate layers
@@ -130,6 +134,7 @@ pub struct MuelleScene {
     cur_material: GlassMaterial,
     cur_dark: bool,
     cur_pos: DockPosition,
+    cur_glass_enabled: bool,
     cur_dpi: f32,
     cur_radius_px: f32,
 }
@@ -143,9 +148,10 @@ impl MuelleScene {
         dark_mode: bool,
         pos: DockPosition,
     ) -> Result<Self> {
+        let glass_enabled = is_windows_transparency_enabled();
         // CRITICAL Muelle fix: enables Windows 11 HostBackdropBrush on this visual window so glass NEVER turns black!
         unsafe {
-            let enable = BOOL::from(true);
+            let enable = BOOL::from(glass_enabled);
             let _ = DwmSetWindowAttribute(
                 visual_hwnd,
                 DWMWA_USE_HOSTBACKDROPBRUSH,
@@ -213,9 +219,10 @@ impl MuelleScene {
         content.Children()?.InsertAtTop(&drag_ghost)?;
 
         let mut scene = Self {
+            visual_hwnd,
             compositor,
             graphics,
-            _target: target,
+            target: Some(target),
             root,
             shadow_host,
             shadow,
@@ -238,11 +245,69 @@ impl MuelleScene {
             cur_material: material,
             cur_dark: dark_mode,
             cur_pos: pos,
+            cur_glass_enabled: glass_enabled,
             cur_dpi: dpi.max(96.0),
             cur_radius_px: 0.0,
         };
         scene.rebuild_material(material, dark_mode, pos)?;
         Ok(scene)
+    }
+
+    /// Forces Windows 11 DWM to re-bind `DWMWA_USE_HOSTBACKDROPBRUSH`, the `DesktopWindowTarget`,
+    /// and a fresh `HostBackdropBrush` on `visual_hwnd`.
+    ///
+    /// Prevents the notorious Windows 11 "solid black glass pill" that occurs when:
+    /// - MacDock auto-starts simultaneously with `explorer.exe` during the Winlogon -> Desktop transition
+    /// - DWM resets after Sleep/Resume, Lock/Unlock, RDP reconnect, or Explorer restart
+    /// - The Dock moves across monitors driven by different GPUs (e.g. Intel UHD + NVIDIA)
+    /// - Windows Transparency effects or Energy Saver toggles on/off
+    pub fn refresh_backdrop(&mut self) {
+        let glass_enabled = is_windows_transparency_enabled();
+        self.cur_glass_enabled = glass_enabled;
+
+        unsafe {
+            // Toggle OFF -> ON so DWM invalidates any stale/black Winlogon-era backdrop binding!
+            let disable = BOOL::from(false);
+            let _ = DwmSetWindowAttribute(
+                self.visual_hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                (&raw const disable).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let enable = BOOL::from(glass_enabled);
+            let _ = DwmSetWindowAttribute(
+                self.visual_hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                (&raw const enable).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let _ = SetWindowPos(
+                self.visual_hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = DwmFlush();
+        }
+
+        // Re-bind DesktopWindowTarget cleanly (keeps the entire visual tree & cached icon brushes intact)
+        if let Ok(desktop_interop) = self.compositor.cast::<ICompositorDesktopInterop>() {
+            if let Some(old_target) = self.target.take() {
+                let _ = old_target.Close();
+                drop(old_target);
+            }
+            if let Ok(new_target) =
+                unsafe { desktop_interop.CreateDesktopWindowTarget(self.visual_hwnd, true) }
+            {
+                let _ = new_target.SetRoot(&self.root);
+                self.target = Some(new_target);
+            }
+        }
+
+        let _ = self.rebuild_material(self.cur_material, self.cur_dark, self.cur_pos);
     }
 
     pub fn set_dpi(&mut self, dpi: f32) {
@@ -274,9 +339,13 @@ impl MuelleScene {
         dark_mode: bool,
         pos: DockPosition,
     ) {
-        let mat_changed =
-            material != self.cur_material || dark_mode != self.cur_dark || pos != self.cur_pos;
+        let glass_now = is_windows_transparency_enabled();
+        let mat_changed = material != self.cur_material
+            || dark_mode != self.cur_dark
+            || pos != self.cur_pos
+            || glass_now != self.cur_glass_enabled;
         if mat_changed {
+            self.cur_glass_enabled = glass_now;
             let _ = self.rebuild_material(material, dark_mode, pos);
             self.label_brushes.clear();
             self.scene_signature.clear();
@@ -731,7 +800,7 @@ impl MuelleScene {
         self.cur_dark = dark_mode;
         self.cur_pos = pos;
 
-        let pal = MuellePalette::resolve(material, dark_mode);
+        let pal = MuellePalette::resolve_with_glass(material, dark_mode, self.cur_glass_enabled);
         let c = &self.compositor;
         let scale = (self.cur_dpi / 96.0).max(1.0);
         let stroke = scale.max(1.0);
@@ -742,8 +811,10 @@ impl MuelleScene {
         children.RemoveAll()?;
 
         let mut fills: Vec<CompositionBrush> = Vec::with_capacity(4);
-        if let Ok(backdrop) = c.CreateHostBackdropBrush() {
-            fills.push(backdrop.cast()?);
+        if self.cur_glass_enabled {
+            if let Ok(backdrop) = c.CreateHostBackdropBrush() {
+                fills.push(backdrop.cast()?);
+            }
         }
         fills.push(c.CreateColorBrushWithColor(pal.tint)?.cast()?);
 

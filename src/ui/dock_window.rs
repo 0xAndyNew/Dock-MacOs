@@ -81,6 +81,30 @@ const TIMER_POLL: usize = 2;
 const TIMER_STARTUP_GUARD: usize = 3;
 const HOTKEY_TOGGLE_TASKBAR: i32 = 9001;
 const HOTKEY_SPOTLIGHT: i32 = 9002;
+const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_CONSOLE_CONNECT: usize = 0x1;
+const WTS_REMOTE_CONNECT: usize = 0x3;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+
+unsafe fn register_session_notifications(hwnd: HWND, register: bool) {
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let dll = to_wide("wtsapi32.dll");
+    let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
+        return;
+    };
+    if register {
+        if let Some(proc) = GetProcAddress(hmod, s!("WTSRegisterSessionNotification")) {
+            let func: unsafe extern "system" fn(HWND, u32) -> i32 = std::mem::transmute(proc);
+            let _ = func(hwnd, 0); // NOTIFY_FOR_THIS_SESSION = 0
+        }
+    } else if let Some(proc) = GetProcAddress(hmod, s!("WTSUnRegisterSessionNotification")) {
+        let func: unsafe extern "system" fn(HWND) -> i32 = std::mem::transmute(proc);
+        let _ = func(hwnd);
+    }
+}
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn primary_button_down() -> bool {
@@ -133,6 +157,8 @@ pub struct DockApp {
     /// so an app that refuses/blocks minimizing NEVER plays a fake Genie animation!
     pending_dock_minimizes: Vec<(isize, usize, RectI, RectI, Instant)>,
     calmed_windows: Vec<isize>,
+    started_at: Instant,
+    backdrop_startup_stage: u8,
     startup_guard_until: Instant,
 }
 
@@ -298,12 +324,17 @@ impl DockApp {
                 input_hwnd_hidden: false,
                 pending_dock_minimizes: Vec::new(),
                 calmed_windows: Vec::new(),
+                started_at: Instant::now(),
+                backdrop_startup_stage: 0,
                 startup_guard_until: Instant::now() + Duration::from_secs(12),
             });
 
             let ptr = &mut *app as *mut DockApp as isize;
             SetWindowLongPtrW(visual_hwnd, GWLP_USERDATA, ptr);
             SetWindowLongPtrW(input_hwnd, GWLP_USERDATA, ptr);
+            register_session_notifications(input_hwnd, true);
+            // Re-bind HostBackdropBrush now that `visual_hwnd` is visible on screen
+            app.scene.refresh_backdrop();
             // Hide native Windows Taskbar FIRST (sets ABS_AUTOHIDE & frees work area),
             // THEN register our AppBar reservation if user chose Always Visible (Never auto-hide)!
             if app.state.config.hide_windows_taskbar {
@@ -386,6 +417,8 @@ impl DockApp {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+        // Re-bind DWM HostBackdropBrush cleanly when moving monitors (crucial on dual-GPU PCs!)
+        self.scene.refresh_backdrop();
         self.input_bounds = RectI::default(); // force input window reposition
         self.sync_dock_appbar();
         self.set_high_fps(true);
@@ -3089,6 +3122,7 @@ impl Drop for DockApp {
             let _ = KillTimer(self.input_hwnd, TIMER_POLL);
             let _ = KillTimer(self.input_hwnd, TIMER_STARTUP_GUARD);
             if !self.input_hwnd.0.is_null() {
+                register_session_notifications(self.input_hwnd, false);
                 SetWindowLongPtrW(self.input_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.input_hwnd);
             }
@@ -3345,6 +3379,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 hide_windows_taskbar();
             }
             app.sync_dock_appbar();
+            app.scene.refresh_backdrop();
+            app.set_high_fps(true);
             return LRESULT(0);
         }
         match msg {
@@ -3370,6 +3406,23 @@ unsafe extern "system" fn dock_wnd_proc(
                 } else if wparam.0 == TIMER_STARTUP_GUARD {
                     if app.state.config.hide_windows_taskbar {
                         ensure_taskbar_hidden();
+                    }
+                    // Re-bind DWM HostBackdropBrush once Explorer & DWM settle after 0-delay logon
+                    // so the glass pill never stays black after a Windows reboot!
+                    let elapsed_ms = app.started_at.elapsed().as_millis();
+                    let next_stage = if elapsed_ms >= 7500 {
+                        3
+                    } else if elapsed_ms >= 3500 {
+                        2
+                    } else if elapsed_ms >= 1200 {
+                        1
+                    } else {
+                        0
+                    };
+                    if next_stage > app.backdrop_startup_stage {
+                        app.backdrop_startup_stage = next_stage;
+                        app.scene.refresh_backdrop();
+                        app.set_high_fps(true);
                     }
                     if Instant::now() >= app.startup_guard_until {
                         let _ = KillTimer(app.input_hwnd, TIMER_STARTUP_GUARD);
@@ -3436,7 +3489,23 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_SETTINGCHANGE => {
                 app.state.refresh_theme();
+                app.scene.refresh_backdrop();
                 app.set_high_fps(true);
+                return LRESULT(0);
+            }
+            WM_DWMCOMPOSITIONCHANGED | WM_POWERBROADCAST => {
+                app.scene.refresh_backdrop();
+                app.set_high_fps(true);
+                return LRESULT(0);
+            }
+            WM_WTSSESSION_CHANGE => {
+                if matches!(
+                    wparam.0,
+                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+                ) {
+                    app.scene.refresh_backdrop();
+                    app.set_high_fps(true);
+                }
                 return LRESULT(0);
             }
             WM_QUERYENDSESSION => {

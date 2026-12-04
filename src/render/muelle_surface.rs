@@ -79,27 +79,50 @@ pub struct MuellePalette {
 
 impl MuellePalette {
     pub fn resolve(material: GlassMaterial, dark_mode: bool) -> Self {
+        Self::resolve_with_glass(material, dark_mode, true)
+    }
+
+    pub fn resolve_with_glass(material: GlassMaterial, dark_mode: bool, glass: bool) -> Self {
         let light = !dark_mode;
+        let pick = |clear: Color, solid: Color| if glass { clear } else { solid };
         let tint = match (material, light) {
-            (GlassMaterial::Standard, true) => color_rgba(255, 255, 255, 46),
-            (GlassMaterial::Standard, false) => color_rgba(28, 28, 30, 82),
-            (GlassMaterial::Frosted, true) => color_rgba(250, 251, 253, 104),
-            (GlassMaterial::Frosted, false) => color_rgba(34, 38, 46, 144),
-            (GlassMaterial::Clear, _) => color_rgba(255, 255, 255, 14),
-            (GlassMaterial::LiquidGlass, true) => color_rgba(245, 249, 255, 36),
-            (GlassMaterial::LiquidGlass, false) => color_rgba(22, 28, 38, 68),
+            (GlassMaterial::Standard, true) => {
+                pick(color_rgba(255, 255, 255, 46), color_rgba(226, 226, 228, 245))
+            }
+            (GlassMaterial::Standard, false) => {
+                pick(color_rgba(28, 28, 30, 82), color_rgba(44, 44, 46, 245))
+            }
+            (GlassMaterial::Frosted, true) => {
+                pick(color_rgba(250, 251, 253, 104), color_rgba(236, 238, 242, 248))
+            }
+            (GlassMaterial::Frosted, false) => {
+                pick(color_rgba(34, 38, 46, 144), color_rgba(40, 44, 52, 248))
+            }
+            (GlassMaterial::Clear, true) => {
+                pick(color_rgba(255, 255, 255, 14), color_rgba(230, 234, 240, 235))
+            }
+            (GlassMaterial::Clear, false) => {
+                pick(color_rgba(255, 255, 255, 14), color_rgba(38, 40, 46, 235))
+            }
+            (GlassMaterial::LiquidGlass, true) => {
+                pick(color_rgba(245, 249, 255, 36), color_rgba(232, 236, 242, 245))
+            }
+            (GlassMaterial::LiquidGlass, false) => {
+                pick(color_rgba(22, 28, 38, 68), color_rgba(34, 40, 50, 245))
+            }
         };
         let (sheen, rim) = match (material, light) {
             (GlassMaterial::Standard, _) => (38, [150, 40, 30, 105]),
             (GlassMaterial::Frosted, true) => (46, [190, 60, 50, 135]),
             (GlassMaterial::Frosted, false) => (30, [115, 35, 28, 90]),
             (GlassMaterial::Clear, _) => (56, [235, 80, 60, 190]),
+            (GlassMaterial::LiquidGlass, _) if !glass => (24, [160, 50, 35, 110]),
             (GlassMaterial::LiquidGlass, true) => (76, [245, 95, 25, 220]),
             (GlassMaterial::LiquidGlass, false) => (60, [220, 70, 20, 185]),
         };
         Self {
             tint,
-            lens: material == GlassMaterial::LiquidGlass,
+            lens: material == GlassMaterial::LiquidGlass && glass,
             sheen,
             rim,
             shadow: if light {
