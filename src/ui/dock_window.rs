@@ -158,8 +158,6 @@ pub struct DockApp {
     /// so an app that refuses/blocks minimizing NEVER plays a fake Genie animation!
     pending_dock_minimizes: Vec<(isize, usize, RectI, RectI, Instant)>,
     calmed_windows: Vec<isize>,
-    started_at: Instant,
-    backdrop_startup_stage: u8,
     startup_guard_until: Instant,
 }
 
@@ -335,8 +333,6 @@ impl DockApp {
                 input_hwnd_hidden: false,
                 pending_dock_minimizes: Vec::new(),
                 calmed_windows: Vec::new(),
-                started_at: Instant::now(),
-                backdrop_startup_stage: 0,
                 startup_guard_until: Instant::now() + Duration::from_secs(12),
             });
 
@@ -344,8 +340,6 @@ impl DockApp {
             SetWindowLongPtrW(visual_hwnd, GWLP_USERDATA, ptr);
             SetWindowLongPtrW(input_hwnd, GWLP_USERDATA, ptr);
             register_session_notifications(input_hwnd, true);
-            // Re-bind HostBackdropBrush now that `visual_hwnd` is visible on screen
-            app.scene.refresh_backdrop();
             // Hide native Windows Taskbar FIRST (sets ABS_AUTOHIDE & frees work area),
             // THEN register our AppBar reservation if user chose Always Visible (Never auto-hide)!
             if app.state.config.hide_windows_taskbar {
@@ -3427,23 +3421,6 @@ unsafe extern "system" fn dock_wnd_proc(
                 } else if wparam.0 == TIMER_STARTUP_GUARD {
                     if app.state.config.hide_windows_taskbar {
                         ensure_taskbar_hidden();
-                    }
-                    // Re-bind DWM HostBackdropBrush once Explorer & DWM settle after 0-delay logon
-                    // so the glass pill never stays black after a Windows reboot!
-                    let elapsed_ms = app.started_at.elapsed().as_millis();
-                    let next_stage = if elapsed_ms >= 7500 {
-                        3
-                    } else if elapsed_ms >= 3500 {
-                        2
-                    } else if elapsed_ms >= 1200 {
-                        1
-                    } else {
-                        0
-                    };
-                    if next_stage > app.backdrop_startup_stage {
-                        app.backdrop_startup_stage = next_stage;
-                        app.scene.refresh_backdrop();
-                        app.set_high_fps(true);
                     }
                     if Instant::now() >= app.startup_guard_until {
                         let _ = KillTimer(app.input_hwnd, TIMER_STARTUP_GUARD);

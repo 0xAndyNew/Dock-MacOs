@@ -37,13 +37,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER,
 };
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 const fn color_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -100,7 +97,6 @@ pub struct ScenePillDips {
 
 /// Pure `Windows.UI.Composition` Muelle Dock Scene.
 pub struct MuelleScene {
-    visual_hwnd: HWND,
     compositor: Compositor,
     graphics: CompositionGraphicsDevice,
     _target: DesktopWindowTarget,
@@ -149,9 +145,11 @@ impl MuelleScene {
         pos: DockPosition,
     ) -> Result<Self> {
         let glass_enabled = is_windows_transparency_enabled();
-        // CRITICAL Muelle fix: enables Windows 11 HostBackdropBrush on this visual window so glass NEVER turns black!
+        // CRITICAL Muelle rule: set DWMWA_USE_HOSTBACKDROPBRUSH = true ONCE BEFORE CreateDesktopWindowTarget,
+        // and NEVER toggle it to false afterwards (toggling it off after CreateDesktopWindowTarget permanently
+        // breaks HostBackdropBrush on Windows 11 and turns the glass pill solid black!).
         unsafe {
-            let enable = BOOL::from(glass_enabled);
+            let enable = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
                 visual_hwnd,
                 DWMWA_USE_HOSTBACKDROPBRUSH,
@@ -219,7 +217,6 @@ impl MuelleScene {
         content.Children()?.InsertAtTop(&drag_ghost)?;
 
         let mut scene = Self {
-            visual_hwnd,
             compositor,
             graphics,
             _target: target,
@@ -253,41 +250,11 @@ impl MuelleScene {
         Ok(scene)
     }
 
-    /// Forces Windows 11 DWM to re-bind `DWMWA_USE_HOSTBACKDROPBRUSH` and a fresh
-    /// `HostBackdropBrush` on `visual_hwnd` WITHOUT ever closing `DesktopWindowTarget`
-    /// (Windows forbids creating a second `DesktopWindowTarget` on the same HWND!).
+    /// Safely refreshes the glass material brushes when Windows transparency, Energy Saver,
+    /// DWM composition, session unlock, or theme changes — WITHOUT ever toggling
+    /// `DWMWA_USE_HOSTBACKDROPBRUSH` off (which would break HostBackdropBrush on Windows 11!).
     pub fn refresh_backdrop(&mut self) {
-        let glass_enabled = is_windows_transparency_enabled();
-        self.cur_glass_enabled = glass_enabled;
-
-        unsafe {
-            // Toggle OFF -> ON so DWM invalidates any stale/black Winlogon-era backdrop binding!
-            let disable = BOOL::from(false);
-            let _ = DwmSetWindowAttribute(
-                self.visual_hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&raw const disable).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            );
-            let enable = BOOL::from(glass_enabled);
-            let _ = DwmSetWindowAttribute(
-                self.visual_hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&raw const enable).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            );
-            let _ = SetWindowPos(
-                self.visual_hwnd,
-                HWND::default(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let _ = DwmFlush();
-        }
-
+        self.cur_glass_enabled = is_windows_transparency_enabled();
         let _ = self.rebuild_material(self.cur_material, self.cur_dark, self.cur_pos);
     }
 

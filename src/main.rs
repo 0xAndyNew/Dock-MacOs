@@ -82,6 +82,11 @@ fn main() {
         .ok()
     };
 
+    // 3b. During cold Windows logon (0-delay Task Scheduler), wait briefly until Explorer's
+    //     desktop shell (`Shell_TrayWnd`) exists so DWM `HostBackdropBrush` binds cleanly to the
+    //     live user desktop (0ms overhead on normal launches when Explorer is already running!).
+    wait_for_desktop_shell_ready();
+
     let config = load_config();
     tracing::info!(
         "Starting MacDock (icon_size={}, auto_hide={:?}, multi_monitor={:?}, menu_bar={})",
@@ -113,5 +118,35 @@ fn main() {
             DispatchMessageW(&msg);
         }
         OleUninitialize();
+    }
+}
+
+fn wait_for_desktop_shell_ready() {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    let tray_cls = to_wide("Shell_TrayWnd");
+    let already_ready = unsafe {
+        FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null())
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false)
+    };
+    if already_ready {
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(60));
+        let ready = unsafe {
+            FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null())
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false)
+        };
+        if ready {
+            // Brief settle for DWM desktop transition after Shell_TrayWnd appears
+            std::thread::sleep(Duration::from_millis(350));
+            return;
+        }
     }
 }
