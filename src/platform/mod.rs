@@ -128,6 +128,50 @@ pub unsafe fn from_pwstr(ptr: PWSTR) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr.0, len))
 }
 
+/// Returns `true` when the current process is running elevated (Administrator privileges).
+/// Used to enable UIPI-safe `WM_DROPFILES` / `WM_CLOSE` message filters so MacDock works
+/// seamlessly in BOTH Standard User and Administrator modes!
+pub fn is_process_elevated() -> bool {
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+/// Allows essential Explorer/Installer Win32 messages (`WM_DROPFILES`, `WM_COPYDATA`,
+/// `WM_COPYGLOBALDATA`, `WM_CLOSE`) to cross Windows UIPI boundaries when MacDock is
+/// running elevated (Administrator), so dragging files from Explorer and upgrading from
+/// a standard-user `MacDock-Setup.exe` both work cleanly.
+pub fn allow_uipi_messages_for_window(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, MSGFLT_ALLOW, WM_CLOSE, WM_COPYDATA, WM_DROPFILES,
+    };
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+    unsafe {
+        for msg in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA, WM_CLOSE] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+        }
+    }
+}
+
 /// Returns `true` when Windows 11 desktop glass transparency is active:
 /// "Transparency effects" (`EnableTransparency`) is ON and Energy Saver is OFF.
 /// When `false`, `HostBackdropBrush` renders solid black on Windows 11, so the Dock

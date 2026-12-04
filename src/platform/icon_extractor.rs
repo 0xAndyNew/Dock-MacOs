@@ -110,6 +110,20 @@ impl IconCache {
         macos_squircle: bool,
         dark_mode: bool,
     ) -> IconImage {
+        self.get_or_load_app_with_status(path, aumid, fallback_hwnd, macos_squircle, dark_mode)
+            .0
+    }
+
+    /// Same as `get_or_load_app`, also returning `is_real` (`true` when extracted natively, `false`
+    /// when currently displaying a temporary fallback placeholder awaiting boot/HWND retry).
+    pub fn get_or_load_app_with_status(
+        &mut self,
+        path: &str,
+        aumid: Option<&str>,
+        fallback_hwnd: Option<isize>,
+        macos_squircle: bool,
+        dark_mode: bool,
+    ) -> (IconImage, bool) {
         let lower = path.to_ascii_lowercase();
         let aumid_norm = aumid
             .map(|s| s.trim().to_ascii_lowercase())
@@ -128,7 +142,7 @@ impl IconCache {
             // If we previously cached a fallback squircle (e.g. at early Windows logon before Shell
             // was ready, or while an app was closed), retry on backoff or when a live HWND appears!
             if !self.should_retry_fallback(&key, fallback_hwnd.is_some()) {
-                return img.clone();
+                return (img.clone(), !self.fallback_keys.contains(&key));
             }
         }
 
@@ -145,17 +159,23 @@ impl IconCache {
 
         self.record_fallback_result(&key, is_fallback);
         self.cache.insert(key, final_img.clone());
-        final_img
+        (final_img, !is_fallback)
     }
 
     /// Loads the real Windows 11 Shell folder icon (preserving Downloads/Documents special icons!).
     /// Automatically retries if Windows Shell wasn't ready yet at boot, and falls back to the
     /// genuine Windows generic folder icon rather than a blank colored square.
     pub fn get_folder_icon(&mut self, folder_path: &str) -> IconImage {
+        self.get_folder_icon_with_status(folder_path).0
+    }
+
+    /// Same as `get_folder_icon`, also returning `is_real` so GPU caches refresh automatically
+    /// once a boot-time fallback upgrades to the real Shell folder icon.
+    pub fn get_folder_icon_with_status(&mut self, folder_path: &str) -> (IconImage, bool) {
         let key = format!("__win_folder__:{}", folder_path.to_ascii_lowercase());
         if let Some(img) = self.cache.get(&key) {
             if !self.should_retry_fallback(&key, false) {
-                return img.clone();
+                return (img.clone(), !self.fallback_keys.contains(&key));
             }
         }
         let extracted = extract_shell_parsing_icon(folder_path, 256)
@@ -167,7 +187,7 @@ impl IconCache {
         let polished = trim_and_normalize_icon(&raw, 160);
         self.record_fallback_result(&key, is_fallback);
         self.cache.insert(key, polished.clone());
-        polished
+        (polished, !is_fallback)
     }
 
     pub fn get_start_icon(&mut self) -> IconImage {

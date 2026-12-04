@@ -20,11 +20,11 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION,
+    FindWindowExW, MessageBoxW, PostMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION,
     MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE,
 };
 
-const APP_VERSION: &str = "0.10.18";
+const APP_VERSION: &str = "0.10.19";
 const EMBEDDED_MACDOCK_EXE: &[u8] = include_bytes!("../../target/release/macdock.exe");
 
 fn main() {
@@ -67,16 +67,41 @@ fn desktop_shortcut_path() -> Option<PathBuf> {
     dirs::desktop_dir().map(|d| d.join("MacDock.lnk"))
 }
 
-fn stop_running_macdock() {
+fn stop_running_macdock(app_exe: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     unsafe {
         let cls = to_wide("MacDockMainWindowClass");
-        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                thread::sleep(Duration::from_millis(600));
+        let mut prev = HWND::default();
+        loop {
+            match FindWindowExW(HWND::default(), prev, PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+                Ok(hwnd) if !hwnd.0.is_null() => {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    prev = hwnd;
+                }
+                _ => break,
             }
         }
     }
+
+    // Wait up to 2.5s for MacDock to finish restoring the taskbar and release MacDock.exe cleanly
+    for _ in 0..25 {
+        thread::sleep(Duration::from_millis(100));
+        if !app_exe.exists() || fs::OpenOptions::new().write(true).open(app_exe).is_ok() {
+            break;
+        }
+    }
+
+    // Final safety fallback if an older/stuck instance is still locking MacDock.exe
+    if app_exe.exists() && fs::OpenOptions::new().write(true).open(app_exe).is_err() {
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/IM", "MacDock.exe", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        thread::sleep(Duration::from_millis(350));
+    }
+
     restore_windows_taskbar();
 }
 
@@ -102,7 +127,8 @@ fn run_install() {
         return;
     }
 
-    stop_running_macdock();
+    let app_exe = dir.join("MacDock.exe");
+    stop_running_macdock(&app_exe);
 
     if let Err(e) = fs::create_dir_all(&dir) {
         msg_box(
@@ -113,7 +139,6 @@ fn run_install() {
         return;
     }
 
-    let app_exe = dir.join("MacDock.exe");
     if let Err(e) = fs::write(&app_exe, EMBEDDED_MACDOCK_EXE) {
         msg_box(
             "Lỗi cài đặt MacDock",
@@ -203,7 +228,7 @@ fn run_uninstall() {
         return;
     }
 
-    stop_running_macdock();
+    stop_running_macdock(&install_dir().join("MacDock.exe"));
     let _ = set_launch_at_startup(false);
 
     // Remove shortcuts

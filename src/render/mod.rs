@@ -17,7 +17,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
@@ -55,7 +57,7 @@ impl GpuContext {
         unsafe {
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
             let mut d3d_device = None;
-            D3D11CreateDevice(
+            let hw_res = D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 None,
@@ -65,8 +67,24 @@ impl GpuContext {
                 Some(&mut d3d_device),
                 None,
                 None,
-            )?;
-            let d3d_device = d3d_device.unwrap();
+            );
+            if hw_res.is_err() || d3d_device.is_none() {
+                d3d_device = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    None,
+                )?;
+            }
+            let d3d_device = d3d_device.ok_or_else(|| {
+                windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+            })?;
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
             let dxgi_adapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;

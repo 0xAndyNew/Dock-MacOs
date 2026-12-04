@@ -324,4 +324,8 @@ fn user_profile_relocation_and_run_as_admin_eligibility() {
     assert!(!can_launch_as_admin(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
     assert!(!can_launch_as_admin("https://github.com/0xAndyNew/Dock-MacOs"));
     assert!(!can_launch_as_admin(""));
+
+    // Elevation & transparency probes must never panic on any Windows session
+    let _elevated = macdock::platform::is_process_elevated();
+    let _transparent = macdock::platform::is_windows_transparency_enabled();
 }

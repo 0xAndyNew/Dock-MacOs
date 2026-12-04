@@ -5,7 +5,7 @@ use macdock::platform::taskbar::TaskbarSafetyGuard;
 use macdock::platform::to_wide;
 use macdock::ui::dock_window::DockApp;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
@@ -59,12 +59,13 @@ fn main() {
         let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
 
-    // 2. Prevent running duplicate instances
+    // 2. Prevent running duplicate instances (even across Standard User <-> Administrator elevation!)
     let mutex_name = to_wide("Local\\MacDockRustSingleInstance");
     let _single_instance = unsafe {
         let handle = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok();
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            tracing::warn!("MacDock is already running.");
+        let err = GetLastError();
+        if err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED {
+            tracing::warn!("MacDock is already running (err={:?}).", err);
             return;
         }
         handle

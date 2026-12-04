@@ -32,9 +32,10 @@ use crate::platform::window_tracker::{
     WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
-    can_launch_as_admin, copy_text_to_clipboard, launch_app, launch_app_as_admin,
-    open_file_with_app, open_start_menu_reliable, resolve_shortcut_target, reveal_in_explorer,
-    shell_open, to_wide, RectI,
+    allow_uipi_messages_for_window, can_launch_as_admin, copy_text_to_clipboard,
+    is_process_elevated, launch_app, launch_app_as_admin, open_file_with_app,
+    open_start_menu_reliable, resolve_shortcut_target, reveal_in_explorer, shell_open, to_wide,
+    RectI,
 };
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
 use crate::render::GpuContext;
@@ -262,8 +263,18 @@ impl DockApp {
             let zoom_animator = WindowZoomAnimator::new(gpu.clone())?;
 
             let win_events = WinEventWatcher::start(input_hwnd);
-            // Register OLE Drag & Drop directly on `input_hwnd` (EXACTLY like Muelle!)
-            let ole_drop = OleDropRegistration::register(input_hwnd, input_hwnd, drag_queue.clone());
+            // Allow UIPI-safe WM_DROPFILES / WM_CLOSE so MacDock works seamlessly in BOTH
+            // Standard User and Administrator (elevated) modes!
+            allow_uipi_messages_for_window(visual_hwnd);
+            allow_uipi_messages_for_window(input_hwnd);
+            // When running elevated (Admin), Windows blocks cross-integrity OLE IDropTarget from
+            // Medium-integrity Explorer, so enable classic WM_DROPFILES alongside OLE registration!
+            let ole_drop = if is_process_elevated() {
+                windows::Win32::UI::Shell::DragAcceptFiles(input_hwnd, true);
+                OleDropRegistration::register(input_hwnd, input_hwnd, drag_queue.clone())
+            } else {
+                OleDropRegistration::register(input_hwnd, input_hwnd, drag_queue.clone())
+            };
 
             let _ = RegisterHotKey(
                 input_hwnd,
@@ -663,7 +674,7 @@ impl DockApp {
                         .aumid
                         .as_deref()
                         .or_else(|| windows.iter().find_map(|w| w.aumid.as_deref()));
-                    let icon = self.state.icon_cache.get_or_load_app(
+                    let (icon, is_real) = self.state.icon_cache.get_or_load_app_with_status(
                         &app.path,
                         eff_aumid,
                         fb,
@@ -671,10 +682,11 @@ impl DockApp {
                         dark,
                     );
                     let key = format!(
-                        "app:{}|a:{}|fb:{}|sq:{}|dk:{}",
+                        "app:{}|a:{}|fb:{}|ok:{}|sq:{}|dk:{}",
                         app.path.to_ascii_lowercase(),
                         eff_aumid.unwrap_or("").to_ascii_lowercase(),
                         fb.is_some() as u8,
+                        is_real as u8,
                         squircle as u8,
                         dark as u8
                     );
@@ -689,7 +701,7 @@ impl DockApp {
                 }
                 DockSlotItem::RunningApp { app_key, name, exe_path, aumid, windows, .. } => {
                     let fb = windows.first().map(|w| w.hwnd);
-                    let icon = self.state.icon_cache.get_or_load_app(
+                    let (icon, is_real) = self.state.icon_cache.get_or_load_app_with_status(
                         exe_path,
                         aumid.as_deref(),
                         fb,
@@ -697,9 +709,10 @@ impl DockApp {
                         dark,
                     );
                     let key = format!(
-                        "run:{}|a:{}|sq:{}|dk:{}",
+                        "run:{}|a:{}|ok:{}|sq:{}|dk:{}",
                         app_key,
                         aumid.as_deref().unwrap_or("").to_ascii_lowercase(),
+                        is_real as u8,
                         squircle as u8,
                         dark as u8
                     );
@@ -737,8 +750,12 @@ impl DockApp {
                     });
                 }
                 DockSlotItem::FolderStack { folder, .. } => {
-                    let key = format!("win:folder:{}", folder.path.to_ascii_lowercase());
-                    let icon = self.state.icon_cache.get_folder_icon(&folder.path);
+                    let (icon, is_real) = self.state.icon_cache.get_folder_icon_with_status(&folder.path);
+                    let key = format!(
+                        "win:folder:{}|ok:{}",
+                        folder.path.to_ascii_lowercase(),
+                        is_real as u8
+                    );
                     specs.push(SlotVisualSpec {
                         key,
                         kind: SlotKind::Icon,
@@ -3003,7 +3020,11 @@ impl DockApp {
                             .push((w.hwnd, slot_idx, whole, vis, Instant::now()));
                     }
                     set_dwm_transitions_disabled(w.hwnd, true);
-                    let _ = minimize_window(w.hwnd);
+                    if !minimize_window(w.hwnd) {
+                        // Clean up if Windows UIPI declined minimizing an elevated window from a standard-user Dock
+                        set_dwm_transitions_disabled(w.hwnd, false);
+                        self.pending_dock_minimizes.retain(|(h, _, _, _, _)| *h != w.hwnd);
+                    }
                 }
             }
             self.pending_window_refresh = true;
@@ -3464,6 +3485,32 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_MACDOCK_OLE_DRAG => {
                 app.process_external_drag_events();
+                return LRESULT(0);
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+                // UIPI-compatible DragAcceptFiles drop handler when MacDock runs elevated (Admin)
+                use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut paths = Vec::new();
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len > 0 {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if written > 0 {
+                            paths.push(String::from_utf16_lossy(&buf[..written as usize]));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    app.handle_external_drop(paths, pt.x, pt.y);
+                    app.state.external_drag = None;
+                    app.set_high_fps(true);
+                }
                 return LRESULT(0);
             }
             WM_MACDOCK_COMMAND => {
