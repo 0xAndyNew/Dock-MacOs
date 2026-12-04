@@ -16,6 +16,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow,
 };
@@ -23,15 +24,16 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindowAsync,
+    SwitchToThisWindow, ASFW_ANY, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
+    GW_OWNER, OBJID_WINDOW, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -761,6 +763,7 @@ pub fn any_window_overlaps_or_fullscreen(
 /// Exact Muelle `group_is_foreground`: checks the LIVE native Win32 foreground state,
 /// NOT a stale tracker snapshot — because Windows can keep reporting a just-minimized
 /// window as foreground until another window activates!
+/// Also treats an app's active owned modal popup (`GA_ROOTOWNER`) as belonging to that group.
 pub fn is_group_foreground_live(hwnds: &[isize]) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -768,7 +771,8 @@ pub fn is_group_foreground_live(hwnds: &[isize]) -> bool {
             return false;
         }
         let fg_val = fg.0 as isize;
-        if !hwnds.contains(&fg_val) {
+        let root_owner_val = GetAncestor(fg, GA_ROOTOWNER).0 as isize;
+        if !hwnds.contains(&fg_val) && !hwnds.contains(&root_owner_val) {
             return false;
         }
         IsWindow(fg).as_bool() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool()
@@ -829,10 +833,29 @@ pub fn set_dwm_transitions_disabled(hwnd_val: isize, disabled: bool) {
     }
 }
 
-/// Brings a single window reliably to the foreground (restoring it cleanly if minimized).
-/// Uses Muelle's non-blocking `ShowWindowAsync` + `SwitchToThisWindow` fallback so
-/// elevated apps (Task Manager, Admin Terminal) and background apps ALWAYS open cleanly
-/// without fighting maximized state or blocking the Dock UI thread!
+/// Resolves the actual window Windows Taskbar activates when clicking `hwnd`:
+/// if `hwnd` currently has an enabled, visible owned modal popup (e.g. "Save As", "Open File",
+/// login/unlock dialog, warning prompt), returns that popup via `GetLastActivePopup`.
+unsafe fn resolve_focus_target_hwnd(hwnd: HWND) -> HWND {
+    let popup = GetLastActivePopup(hwnd);
+    if !popup.0.is_null()
+        && popup != hwnd
+        && IsWindow(popup).as_bool()
+        && IsWindowVisible(popup).as_bool()
+        && IsWindowEnabled(popup).as_bool()
+    {
+        popup
+    } else {
+        hwnd
+    }
+}
+
+/// Brings a single window reliably to the foreground (restoring it cleanly if minimized),
+/// matching native Windows Taskbar activation:
+/// - Resolves `GetLastActivePopup` so apps with open modal dialogs activate the dialog directly.
+/// - Uses non-blocking `ShowWindowAsync(SW_RESTORE)` + `BringWindowToTop` + `SetForegroundWindow`
+///   with `SwitchToThisWindow` fallback so elevated apps (Task Manager, Admin Terminal) and
+///   background apps ALWAYS open cleanly without blocking the Dock UI thread!
 pub fn focus_window(hwnd_val: isize) {
     let hwnd = HWND(hwnd_val as *mut _);
     unsafe {
@@ -845,8 +868,10 @@ pub fn focus_window(hwnd_val: isize) {
                 SwitchToThisWindow(hwnd, true);
             }
         }
-        if !SetForegroundWindow(hwnd).as_bool() {
-            SwitchToThisWindow(hwnd, true);
+        let target = resolve_focus_target_hwnd(hwnd);
+        let _ = BringWindowToTop(target);
+        if !SetForegroundWindow(target).as_bool() {
+            SwitchToThisWindow(target, true);
         }
     }
 }

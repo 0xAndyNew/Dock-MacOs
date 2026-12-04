@@ -8,19 +8,21 @@ use super::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{
     CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
     ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
     SHDefExtractIconW, SHGetFileInfoW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, GCLP_HICON, HICON, ICON_BIG,
@@ -38,6 +40,9 @@ pub struct IconImage {
 pub struct IconCache {
     cache: HashMap<String, IconImage>,
     fallback_keys: HashSet<String>,
+    /// Timed retry schedule for icons that fell back to placeholders (e.g. during fast 0-delay
+    /// Windows logon before Explorer's Shell Icon Cache finishes initializing).
+    retry_after: HashMap<String, (Instant, u8)>,
 }
 
 impl IconCache {
@@ -45,6 +50,41 @@ impl IconCache {
         Self {
             cache: HashMap::new(),
             fallback_keys: HashSet::new(),
+            retry_after: HashMap::new(),
+        }
+    }
+
+    fn should_retry_fallback(&self, key: &str, force_now: bool) -> bool {
+        if !self.fallback_keys.contains(key) {
+            return false;
+        }
+        if force_now {
+            return true;
+        }
+        self.retry_after
+            .get(key)
+            .map(|(when, attempts)| *attempts < 5 && Instant::now() >= *when)
+            .unwrap_or(false)
+    }
+
+    fn record_fallback_result(&mut self, key: &str, is_fallback: bool) {
+        if is_fallback {
+            self.fallback_keys.insert(key.to_string());
+            let prev_attempts = self.retry_after.get(key).map(|(_, n)| *n).unwrap_or(0);
+            let next_attempts = prev_attempts.saturating_add(1);
+            let delay_secs = match next_attempts {
+                1 => 2,
+                2 => 5,
+                3 => 10,
+                _ => 20,
+            };
+            self.retry_after.insert(
+                key.to_string(),
+                (Instant::now() + Duration::from_secs(delay_secs), next_attempts),
+            );
+        } else {
+            self.fallback_keys.remove(key);
+            self.retry_after.remove(key);
         }
     }
 
@@ -85,9 +125,9 @@ impl IconCache {
             ),
         };
         if let Some(img) = self.cache.get(&key) {
-            // If we previously cached a fallback squircle while closed and now have a live window HWND,
-            // retry extraction immediately so the real icon replaces the placeholder!
-            if !(self.fallback_keys.contains(&key) && fallback_hwnd.is_some()) {
+            // If we previously cached a fallback squircle (e.g. at early Windows logon before Shell
+            // was ready, or while an app was closed), retry on backoff or when a live HWND appears!
+            if !self.should_retry_fallback(&key, fallback_hwnd.is_some()) {
                 return img.clone();
             }
         }
@@ -103,25 +143,29 @@ impl IconCache {
             polished
         };
 
-        if is_fallback {
-            self.fallback_keys.insert(key.clone());
-        } else {
-            self.fallback_keys.remove(&key);
-        }
+        self.record_fallback_result(&key, is_fallback);
         self.cache.insert(key, final_img.clone());
         final_img
     }
 
     /// Loads the real Windows 11 Shell folder icon (preserving Downloads/Documents special icons!).
+    /// Automatically retries if Windows Shell wasn't ready yet at boot, and falls back to the
+    /// genuine Windows generic folder icon rather than a blank colored square.
     pub fn get_folder_icon(&mut self, folder_path: &str) -> IconImage {
         let key = format!("__win_folder__:{}", folder_path.to_ascii_lowercase());
         if let Some(img) = self.cache.get(&key) {
-            return img.clone();
+            if !self.should_retry_fallback(&key, false) {
+                return img.clone();
+            }
         }
-        let raw = extract_shell_parsing_icon(folder_path, 256)
-            .or_else(|| extract_shgetfileinfo_icon(folder_path))
+        let extracted = extract_shell_parsing_icon(folder_path, 256)
+            .or_else(|| extract_shgetfileinfo_icon(folder_path));
+        let is_fallback = extracted.is_none();
+        let raw = extracted
+            .or_else(extract_generic_folder_icon)
             .unwrap_or_else(|| generate_fallback_squircle_icon(folder_path));
         let polished = trim_and_normalize_icon(&raw, 160);
+        self.record_fallback_result(&key, is_fallback);
         self.cache.insert(key, polished.clone());
         polished
     }
@@ -537,6 +581,27 @@ fn extract_shgetfileinfo_icon(path: &str) -> Option<IconImage> {
             Some(&mut sfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok == 0 || sfi.hIcon.0.is_null() {
+            return None;
+        }
+        let img = hicon_to_premul_bgra(sfi.hIcon);
+        let _ = DestroyIcon(sfi.hIcon);
+        img
+    }
+}
+
+/// Extracts Windows' built-in generic folder icon without requiring a specific path on disk.
+fn extract_generic_folder_icon() -> Option<IconImage> {
+    let wide = to_wide("folder");
+    let mut sfi = SHFILEINFOW::default();
+    unsafe {
+        let ok = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_DIRECTORY,
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
         );
         if ok == 0 || sfi.hIcon.0.is_null() {
             return None;

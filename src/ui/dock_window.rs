@@ -32,8 +32,9 @@ use crate::platform::window_tracker::{
     WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
-    copy_text_to_clipboard, launch_app, open_file_with_app, open_start_menu_reliable,
-    resolve_shortcut_target, reveal_in_explorer, shell_open, to_wide, RectI,
+    can_launch_as_admin, copy_text_to_clipboard, launch_app, launch_app_as_admin,
+    open_file_with_app, open_start_menu_reliable, resolve_shortcut_target, reveal_in_explorer,
+    shell_open, to_wide, RectI,
 };
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
 use crate::render::GpuContext;
@@ -1559,21 +1560,44 @@ impl DockApp {
                 open_start_menu_reliable(self.input_hwnd);
             }
             DockSlotItem::PinnedApp { app, app_key, windows, .. } => {
-                if windows.is_empty() {
-                    if !activate_running_tray_app_by_path(&app.path) {
+                let handled_live =
+                    !windows.is_empty() && self.activate_or_toggle_app_windows(hidx, &windows);
+                if !handled_live {
+                    let app_path = app.path.clone();
+                    if crate::platform::tray_bridge::is_tray_only_single_instance_utility(&app_path) {
+                        // Wake single-instance tray utilities (UniKey, EVKey, Lightshot, KeePass, IDM)
+                        // on a background STA thread; if not running, launch natively via Explorer!
+                        let app_args = app.args.clone();
+                        let app_aumid = app.aumid.clone();
+                        self.state.start_launch_bounce(&app_key);
+                        self.pending_window_refresh = true;
+                        self.set_high_fps(true);
+                        std::thread::spawn(move || {
+                            let com_ok = unsafe {
+                                windows::Win32::System::Com::CoInitializeEx(
+                                    None,
+                                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                                )
+                                .is_ok()
+                            };
+                            if !activate_running_tray_app_by_path(&app_path) {
+                                launch_app(&app_path, app_args.as_deref(), app_aumid.as_deref());
+                            }
+                            if com_ok {
+                                unsafe {
+                                    windows::Win32::System::Com::CoUninitialize();
+                                }
+                            }
+                        });
+                    } else {
                         self.state.start_launch_bounce(&app_key);
                         self.set_high_fps(true);
                         launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
-                    } else {
-                        self.pending_window_refresh = true;
-                        self.set_high_fps(true);
                     }
-                } else {
-                    self.activate_or_toggle_app_windows(hidx, &windows);
                 }
             }
             DockSlotItem::RunningApp { windows, .. } => {
-                self.activate_or_toggle_app_windows(hidx, &windows);
+                let _ = self.activate_or_toggle_app_windows(hidx, &windows);
             }
             DockSlotItem::MinimizedWindow { window } => {
                 let mut animated = false;
@@ -2370,12 +2394,17 @@ impl DockApp {
                 UiCommand::LaunchNewInstance { path, args } => {
                     let key = normalize_app_key(&path);
                     self.state.start_launch_bounce(&key);
-                    shell_open(&path, args.as_deref());
+                    launch_app(&path, args.as_deref(), None);
                 }
                 UiCommand::LaunchApp { path, args, aumid } => {
                     let key = normalize_app_key(&path);
                     self.state.start_launch_bounce(&key);
                     launch_app(&path, args.as_deref(), aumid.as_deref());
+                }
+                UiCommand::LaunchAppAsAdmin { path, args } => {
+                    let key = normalize_app_key(&path);
+                    self.state.start_launch_bounce(&key);
+                    launch_app_as_admin(&path, args.as_deref());
                 }
                 UiCommand::KeepInDock { name, path, aumid } => {
                     let candidate = build_pinned_app_from_running(&name, &path, aumid);
@@ -2620,14 +2649,44 @@ impl DockApp {
                     }
                 }
                 UiCommand::InvokeTrayIcon(name) => {
-                    let _ = invoke_tray_icon(&name);
+                    std::thread::spawn(move || {
+                        let com_ok = unsafe {
+                            windows::Win32::System::Com::CoInitializeEx(
+                                None,
+                                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                            )
+                            .is_ok()
+                        };
+                        let _ = invoke_tray_icon(&name);
+                        if com_ok {
+                            unsafe {
+                                windows::Win32::System::Com::CoUninitialize();
+                            }
+                        }
+                    });
                 }
                 UiCommand::ActivateTrayApp(item) => {
-                    let _ = activate_tray_item(&item);
+                    std::thread::spawn(move || {
+                        let com_ok = unsafe {
+                            windows::Win32::System::Com::CoInitializeEx(
+                                None,
+                                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                            )
+                            .is_ok()
+                        };
+                        let _ = activate_tray_item(&item);
+                        if com_ok {
+                            unsafe {
+                                windows::Win32::System::Com::CoUninitialize();
+                            }
+                        }
+                    });
                     self.pending_window_refresh = true;
                 }
                 UiCommand::QuitTrayApp(item) => {
-                    let _ = quit_tray_item(&item);
+                    std::thread::spawn(move || {
+                        let _ = quit_tray_item(&item);
+                    });
                     self.pending_window_refresh = true;
                 }
                 UiCommand::ForceQuitTrayApp(item) => {
@@ -2654,6 +2713,20 @@ impl DockApp {
                             alt_destructive: false,
                         }),
                     ];
+                    if can_launch_as_admin(&item.exe_path) {
+                        entries.push(ContextMenuEntry::Item(ContextMenuItem {
+                            label: "Chạy với quyền Administrator".into(),
+                            alt_label: None,
+                            command: UiCommand::LaunchAppAsAdmin {
+                                path: item.exe_path.clone(),
+                                args: None,
+                            },
+                            alt_command: None,
+                            checked: false,
+                            destructive: false,
+                            alt_destructive: false,
+                        }));
+                    }
                     if !item.exe_path.is_empty() {
                         let aumid = query_process_aumid(item.pid);
                         let pin_candidate = build_pinned_app_from_running(
@@ -2826,7 +2899,7 @@ impl DockApp {
         &mut self,
         slot_idx: usize,
         windows: &[crate::platform::window_tracker::TrackedWindow],
-    ) {
+    ) -> bool {
         // Always check LIVE native Win32 state (never stale cached snapshots!)
         let live_hwnds: Vec<isize> = windows
             .iter()
@@ -2835,7 +2908,7 @@ impl DockApp {
             .collect();
         if live_hwnds.is_empty() {
             self.pending_window_refresh = true;
-            return;
+            return false;
         }
 
         let all_minimized = live_hwnds.iter().all(|&h| is_window_minimized_live(h));
@@ -2907,6 +2980,7 @@ impl DockApp {
             focus_app_windows(&live_hwnds);
             self.pending_window_refresh = true;
         }
+        true
     }
 
     fn on_win_event(&mut self, event: u32, hwnd_val: isize) {
@@ -3129,7 +3203,7 @@ fn build_app_context_menu(
         alt_label: None,
         command: UiCommand::LaunchApp {
             path: exe_path.to_string(),
-            args,
+            args: args.clone(),
             aumid: aumid.clone(),
         },
         alt_command: None,
@@ -3137,6 +3211,21 @@ fn build_app_context_menu(
         destructive: false,
         alt_destructive: false,
     }));
+
+    if can_launch_as_admin(exe_path) {
+        rows.push(ContextMenuEntry::Item(ContextMenuItem {
+            label: "Chạy với quyền Administrator".into(),
+            alt_label: None,
+            command: UiCommand::LaunchAppAsAdmin {
+                path: exe_path.to_string(),
+                args,
+            },
+            alt_command: None,
+            checked: false,
+            destructive: false,
+            alt_destructive: false,
+        }));
+    }
 
     if let Some(idx) = pinned_index {
         rows.push(ContextMenuEntry::Item(ContextMenuItem {
@@ -3211,8 +3300,10 @@ fn is_pin_candidate_app(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".exe")
         || lower.ends_with(".lnk")
+        || lower.ends_with(".url")
         || lower.ends_with(".bat")
         || lower.ends_with(".cmd")
+        || lower.ends_with(".msc")
 }
 
 pub fn compute_dock_window_bounds(mon_bounds: &RectI, pos: DockPosition, scale: f32) -> RectI {
@@ -3402,7 +3493,7 @@ fn resolve_pin_candidate(raw_path: String) -> (String, String) {
             .unwrap_or(false);
         if args.is_none()
             && !is_update_stub
-            && !crate::platform::shortcut_has_custom_working_dir(&raw_path, &target)
+            && !crate::platform::shortcut_needs_direct_launch(&raw_path, &target)
             && Path::new(&target).exists()
         {
             let name = friendly_app_name(&target, &fallback_name);

@@ -1,5 +1,5 @@
 use super::DockConfig;
-use crate::platform::heal_missing_pinned_path;
+use crate::platform::{heal_missing_pinned_folder, heal_missing_pinned_path};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +54,18 @@ pub fn load_config_from(path: &Path) -> DockConfig {
                             repaired
                         );
                         app.path = repaired;
+                        healed = true;
+                    }
+                }
+                for folder in &mut cfg.pinned_folders {
+                    if let Some(repaired) = heal_missing_pinned_folder(&folder.name, &folder.path) {
+                        tracing::info!(
+                            "Auto-healed missing pinned folder '{}' from '{}' -> '{}'",
+                            folder.name,
+                            folder.path,
+                            repaired
+                        );
+                        folder.path = repaired;
                         healed = true;
                     }
                 }

@@ -13,7 +13,7 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    HDROP, SIGDN_FILESYSPATH,
+    FOS_NODEREFERENCELINKS, HDROP, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -228,21 +228,30 @@ impl Drop for OleDropRegistration {
     }
 }
 
-/// Opens a native Windows 11 File Open dialog so the user can pick any `.exe` or `.lnk` to pin to the Dock.
+/// Opens a native Windows 11 File Open dialog so the user can pick any `.exe`, `.lnk` shortcut,
+/// `.url`, `.bat`, `.cmd`, `.msc`, or file to pin to the Dock without dereferencing shortcuts!
 pub fn pick_app_to_pin(owner: HWND) -> Option<String> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let _ = dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        let title = to_wide("Add Application to Dock");
+        let _ = dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS);
+        let title = to_wide("Thêm ứng dụng / Shortcut vào Dock");
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
 
-        let f_name = to_wide("Applications (*.exe; *.lnk)");
-        let f_spec = to_wide("*.exe;*.lnk");
-        let filters = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR(f_name.as_ptr()),
-            pszSpec: PCWSTR(f_spec.as_ptr()),
-        }];
+        let f_app_name = to_wide("Ứng dụng & Shortcut (*.exe; *.lnk; *.url; *.bat; *.cmd; *.msc)");
+        let f_app_spec = to_wide("*.exe;*.lnk;*.url;*.bat;*.cmd;*.msc");
+        let f_all_name = to_wide("Tất cả tệp (*.*)");
+        let f_all_spec = to_wide("*.*");
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(f_app_name.as_ptr()),
+                pszSpec: PCWSTR(f_app_spec.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(f_all_name.as_ptr()),
+                pszSpec: PCWSTR(f_all_spec.as_ptr()),
+            },
+        ];
         let _ = dialog.SetFileTypes(&filters);
 
         if dialog.Show(owner).is_err() {

@@ -271,4 +271,57 @@ fn launch_working_dir_and_tray_utility_classification_prevent_app_hangs() {
     assert!(!is_tray_only_single_instance_utility(r"C:\LMHT\Riot Games\Riot Client\RiotClientElectron\Riot Client.exe"));
     assert!(can_safely_wake_by_relaunch(r"C:\Users\Demo\CA PAM Client\CAPAMClient.exe"));
     assert!(can_safely_wake_by_relaunch(r"C:\Program Files (x86)\Garena\Garena\Garena.exe"));
+
+    // Shortcut direct-launch helper stays safe for bare executables and missing shortcuts
+    use macdock::platform::shortcut_needs_direct_launch;
+    assert!(!shortcut_needs_direct_launch(
+        r"C:\Windows\System32\notepad.exe",
+        r"C:\Windows\System32\notepad.exe"
+    ));
+    assert!(!shortcut_needs_direct_launch(
+        r"C:\NonExistent\FakeApp.lnk",
+        r"C:\Windows\System32\notepad.exe"
+    ));
+    assert_eq!(infer_launch_working_dir(r"https://github.com/0xAndyNew/Dock-MacOs"), None);
+    assert_eq!(infer_launch_working_dir(r"C:\Windows"), None);
+}
+
+#[test]
+fn user_profile_relocation_and_run_as_admin_eligibility() {
+    use macdock::platform::{can_launch_as_admin, relocate_user_profile_path_with_home};
+
+    // Stale username paths after Windows reset/account switch must relocate cleanly
+    assert_eq!(
+        relocate_user_profile_path_with_home(
+            r"C:\Users\Wi-Fi\CA PAM Client\CAPAMClient.exe",
+            r"C:\Users\Hieudx2",
+        )
+        .as_deref(),
+        Some(r"C:\Users\Hieudx2\CA PAM Client\CAPAMClient.exe")
+    );
+    assert_eq!(
+        relocate_user_profile_path_with_home(r"C:\Users\Wi-Fi\Downloads", r"C:\Users\Hieudx2")
+            .as_deref(),
+        Some(r"C:\Users\Hieudx2\Downloads")
+    );
+    assert_eq!(
+        relocate_user_profile_path_with_home(r"C:\Users\Hieudx2\Downloads", r"C:\Users\Hieudx2"),
+        None
+    );
+    assert_eq!(
+        relocate_user_profile_path_with_home(
+            r"C:\Program Files\KeePass Password Safe 2\KeePass.exe",
+            r"C:\Users\Hieudx2",
+        ),
+        None
+    );
+
+    // Run as Administrator availability
+    assert!(can_launch_as_admin(r"C:\Windows\System32\cmd.exe"));
+    assert!(can_launch_as_admin(r"C:\Users\Hieudx2\Desktop\Tool.lnk"));
+    assert!(can_launch_as_admin(r"C:\Scripts\deploy.bat"));
+    assert!(!can_launch_as_admin("ms-settings:"));
+    assert!(!can_launch_as_admin(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
+    assert!(!can_launch_as_admin("https://github.com/0xAndyNew/Dock-MacOs"));
+    assert!(!can_launch_as_admin(""));
 }

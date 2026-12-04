@@ -12,13 +12,17 @@ pub mod window_tracker;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::core::{Interface, BSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, RECT};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IPersistFile, IServiceProvider,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    STGM_READ,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -30,7 +34,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink, SLGP_RAWPATH};
+use windows::Win32::UI::Shell::{
+    IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellLinkDataList, IShellLinkW,
+    IShellWindows, ShellExecuteExW, ShellLink, ShellWindows, CSIDL_DESKTOP,
+    SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SID_STopLevelBrowser,
+    SLDF_RUNAS_USER, SLGP_RAWPATH, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, SetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
 };
@@ -181,40 +190,209 @@ pub fn infer_launch_working_dir(target: &str) -> Option<String> {
     Some(parent.to_string_lossy().into_owned())
 }
 
-/// Launches an application, folder, URI (`ms-settings:`, `shell:RecycleBinFolder`, `shell:AppsFolder\<AUMID>`), or document.
-pub fn shell_open(target: &str, args: Option<&str>) {
-    if target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
-        let verb = to_wide("open");
-        let file = to_wide("explorer.exe");
-        let params = to_wide(target);
-        unsafe {
-            ShellExecuteW(
-                HWND::default(),
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                PCWSTR(params.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
+/// Delegates execution directly to the running Windows Desktop Explorer (`explorer.exe`) via
+/// `IShellWindows` -> `SWC_DESKTOP` -> `IShellBrowser` -> `IShellFolderViewDual` -> `IShellDispatch2::ShellExecute`.
+///
+/// This opens applications 100% identically to double-clicking in Windows Explorer / Start Menu:
+/// - Exact parent process (`explorer.exe`) and Explorer's standard environment & security token.
+/// - Native Windows default verb, `.lnk` `Start in`, `ShowCmd` (Maximized/Normal), and `Run as administrator` UAC.
+/// - Native handling of `shell:AppsFolder\<AUMID>`, `ms-settings:`, folders, URLs, `.bat`, `.msc`, `.cpl`.
+unsafe fn try_explorer_shell_execute(
+    file: &str,
+    args: Option<&str>,
+    work_dir: Option<&str>,
+) -> bool {
+    let Ok(shell_windows) =
+        CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+    else {
+        return false;
+    };
+    let mut desktop_hwnd = 0i32;
+    let loc = VARIANT::from(CSIDL_DESKTOP as i32);
+    let empty = VARIANT::default();
+    let Ok(disp) = shell_windows.FindWindowSW(
+        &loc,
+        &empty,
+        SWC_DESKTOP,
+        &mut desktop_hwnd,
+        SWFO_NEEDDISPATCH,
+    ) else {
+        return false;
+    };
+    let Ok(sp) = disp.cast::<IServiceProvider>() else {
+        return false;
+    };
+    let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+        return false;
+    };
+    let Ok(view) = browser.QueryActiveShellView() else {
+        return false;
+    };
+    let Ok(bg_disp) = view.GetItemObject::<IDispatch>(SVGIO_BACKGROUND) else {
+        return false;
+    };
+    let Ok(folder_view) = bg_disp.cast::<IShellFolderViewDual>() else {
+        return false;
+    };
+    let Ok(app_disp) = folder_view.Application() else {
+        return false;
+    };
+    let Ok(shell_dispatch) = app_disp.cast::<IShellDispatch2>() else {
+        return false;
+    };
+
+    let bstr_file = BSTR::from(file);
+    let v_args = args.map(VARIANT::from).unwrap_or_default();
+    let v_dir = work_dir.map(VARIANT::from).unwrap_or_default();
+    let v_verb = VARIANT::default(); // empty -> native Windows default verb
+    let v_show = VARIANT::from(SW_SHOWNORMAL.0);
+
+    shell_dispatch
+        .ShellExecute(&bstr_file, &v_args, &v_dir, &v_verb, &v_show)
+        .is_ok()
+}
+
+/// Native Win32 fallback when Desktop Explorer COM shell is temporarily unavailable (e.g. Explorer restart):
+/// uses `ShellExecuteExW` with `lpVerb = NULL` (Windows default verb) and `SEE_MASK_FLAG_LOG_USAGE`.
+unsafe fn shell_execute_ex_fallback(
+    file: &str,
+    args: Option<&str>,
+    work_dir: Option<&str>,
+    verb: Option<&str>,
+) {
+    let w_file = to_wide(file);
+    let w_args = args.map(to_wide);
+    let w_dir = work_dir.map(to_wide);
+    let w_verb = verb.map(to_wide);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_LOG_USAGE | SEE_MASK_UNICODE,
+        hwnd: HWND::default(),
+        lpVerb: w_verb
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        lpFile: PCWSTR(w_file.as_ptr()),
+        lpParameters: w_args
+            .as_ref()
+            .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+        lpDirectory: w_dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let _ = ShellExecuteExW(&mut sei);
+}
+
+fn shell_open_impl(target: &str, args: Option<&str>) {
+    let (actual_file, actual_args, work_dir) =
+        if target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+            ("explorer.exe".to_string(), Some(target.to_string()), None)
+        } else {
+            (
+                target.to_string(),
+                args.map(str::to_string),
+                infer_launch_working_dir(target),
+            )
+        };
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if !try_explorer_shell_execute(
+            &actual_file,
+            actual_args.as_deref(),
+            work_dir.as_deref(),
+        ) {
+            shell_execute_ex_fallback(
+                &actual_file,
+                actual_args.as_deref(),
+                work_dir.as_deref(),
+                None,
             );
         }
-        return;
     }
-    let verb = to_wide("open");
-    let file = to_wide(target);
-    let params = args.map(to_wide);
-    let work_dir = infer_launch_working_dir(target).map(|d| to_wide(&d));
+}
+
+/// Returns `true` when `path` can be launched elevated via Windows `"runas"` UAC verb
+/// (desktop executables, shortcuts, scripts, consoles — excluding non-elevatable URIs).
+pub fn can_launch_as_admin(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.starts_with("ms-settings:")
+        || lower.starts_with("shell:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://"))
+}
+
+/// Launches an application or shortcut elevated with Windows Administrator privileges (`"runas"` verb),
+/// matching Windows right-click -> "Run as administrator" on a detached STA background thread.
+pub fn launch_app_as_admin(path: &str, args: Option<&str>) {
+    let lower = path.to_ascii_lowercase();
+    let is_uri =
+        lower.starts_with("ms-settings:") || lower.starts_with("shell:") || lower.contains("://");
+    let resolved_path = if !is_uri && !std::path::Path::new(path).exists() {
+        resolve_moved_versioned_exe(path)
+            .or_else(|| heal_missing_pinned_path("", path))
+            .unwrap_or_else(|| path.to_string())
+    } else {
+        path.to_string()
+    };
+
+    let args_owned = args.map(str::to_string);
+    let work_dir = infer_launch_working_dir(&resolved_path);
     unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-            work_dir
-                .as_ref()
-                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-            SW_SHOWNORMAL,
-        );
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
+    std::thread::spawn(move || {
+        let com_ok = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+        };
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            shell_execute_ex_fallback(
+                &resolved_path,
+                args_owned.as_deref(),
+                work_dir.as_deref(),
+                Some("runas"),
+            );
+        }
+        if com_ok {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    });
+}
+
+/// Launches an application, folder, URI (`ms-settings:`, `shell:RecycleBinFolder`, `shell:AppsFolder\<AUMID>`),
+/// or document synchronously on the current STA thread (used by `MacDock-Setup` right before exiting).
+pub fn shell_open_sync(target: &str, args: Option<&str>) {
+    shell_open_impl(target, args);
+}
+
+/// Launches an application, folder, URI (`ms-settings:`, `shell:RecycleBinFolder`, `shell:AppsFolder\<AUMID>`),
+/// or document identically to Windows Explorer on a detached STA background thread so slow/network/DDE/UAC
+/// launches never stall or freeze the Dock UI thread.
+pub fn shell_open(target: &str, args: Option<&str>) {
+    let target_owned = target.to_string();
+    let args_owned = args.map(str::to_string);
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(move || {
+        let com_ok = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+        };
+        shell_open_impl(&target_owned, args_owned.as_deref());
+        if com_ok {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    });
 }
 
 /// Reads a Windows 10/11 App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`, e.g.
@@ -428,8 +606,81 @@ pub fn find_start_menu_shortcut_for_app(name: &str, path: &str) -> Option<String
     None
 }
 
-/// Attempts to heal a missing pinned app path (e.g. a deleted Desktop `.lnk` shortcut or an
-/// auto-updated Squirrel `app-*` executable) by locating the updated exe or Start Menu shortcut.
+/// Rewrites a stale user-profile path (`C:\Users\<old_user>\<subpath>`) to the current user's
+/// home directory (`current_home\<subpath>`). Used to self-heal pinned apps & folders after a
+/// Windows reset, account migration, or config transfer across Windows usernames.
+pub fn relocate_user_profile_path_with_home(
+    missing_path: &str,
+    current_home: &str,
+) -> Option<String> {
+    let trimmed = missing_path.trim().trim_matches('"');
+    let home = current_home.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() || home.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let users_marker = ":\\users\\";
+    let marker_pos = lower.find(users_marker)?;
+    let after_users = &normalized[marker_pos + users_marker.len()..];
+    let slash_pos = after_users.find('\\')?;
+    let rel_subpath = &after_users[slash_pos + 1..];
+    if rel_subpath.is_empty() {
+        return None;
+    }
+    let candidate = format!("{}\\{}", home, rel_subpath);
+    if candidate.eq_ignore_ascii_case(trimmed) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Attempts to relocate a missing `C:\Users\<old_user>\...` path to the current `%USERPROFILE%`
+/// and returns the relocated path if it exists on disk.
+pub fn relocate_user_profile_path(missing_path: &str) -> Option<String> {
+    let home = dirs::home_dir()?.to_string_lossy().into_owned();
+    let candidate = relocate_user_profile_path_with_home(missing_path, &home)?;
+    if std::path::Path::new(&candidate).exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Attempts to heal a missing pinned folder (e.g. `Downloads` / `Documents` still pointing to an
+/// old Windows username after a reset) via `%USERPROFILE%` relocation or Windows known folders.
+pub fn heal_missing_pinned_folder(name: &str, missing_path: &str) -> Option<String> {
+    let trimmed = missing_path.trim().trim_matches('"');
+    if trimmed.is_empty() || std::path::Path::new(trimmed).is_dir() {
+        return None;
+    }
+    if let Some(relocated) = relocate_user_profile_path(trimmed) {
+        if std::path::Path::new(&relocated).is_dir() {
+            return Some(relocated);
+        }
+    }
+    let leaf = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    let known = match leaf.as_str() {
+        "downloads" => dirs::download_dir(),
+        "documents" => dirs::document_dir(),
+        "desktop" => dirs::desktop_dir(),
+        "pictures" => dirs::picture_dir(),
+        "videos" => dirs::video_dir(),
+        "music" => dirs::audio_dir(),
+        _ => None,
+    };
+    known
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Attempts to heal a missing pinned app path (e.g. a deleted Desktop `.lnk` shortcut, an old
+/// Windows user profile after reset, or an auto-updated Squirrel `app-*` executable).
 pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String> {
     let trimmed = missing_path.trim().trim_matches('"');
     let lower = trimmed.to_ascii_lowercase();
@@ -439,6 +690,10 @@ pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String
         || std::path::Path::new(trimmed).exists()
     {
         return None;
+    }
+
+    if let Some(relocated) = relocate_user_profile_path(trimmed) {
+        return Some(relocated);
     }
 
     if let Some(updated_exe) = resolve_moved_versioned_exe(trimmed) {
@@ -456,7 +711,7 @@ pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String
                 .unwrap_or(false);
             if args.is_none()
                 && !is_update_stub
-                && !shortcut_has_custom_working_dir(&start_lnk, &target)
+                && !shortcut_needs_direct_launch(&start_lnk, &target)
                 && std::path::Path::new(&target).exists()
             {
                 return Some(target);
@@ -468,10 +723,20 @@ pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String
     None
 }
 
-/// Launches a classic Win32 or packaged WindowsApps/UWP application reliably.
-/// When `aumid` is known and `path` points inside the ACL-protected `Program Files\WindowsApps`
-/// directory (or no longer exists after a Microsoft Store auto-update), launches via `shell:AppsFolder\<AUMID>`.
+/// Launches a classic Win32 or packaged WindowsApps/UWP application identically to Windows Explorer.
+/// - When `aumid` is known and `path` points inside ACL-protected `Program Files\WindowsApps`
+///   (or no longer exists after a Microsoft Store auto-update), launches via `shell:AppsFolder\<AUMID>`.
+/// - If a pinned `.exe` or `.lnk` disappeared while MacDock was running (e.g. Electron/Squirrel
+///   auto-update or cleaned Desktop shortcut), automatically heals via versioned exe / Start Menu `.lnk`
+///   before delegating to Windows Explorer's shell launcher.
 pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
+    let lower = path.to_ascii_lowercase();
+    let is_protected_windowsapps = lower.contains("\\program files\\windowsapps\\");
+    let is_apps_folder = lower.starts_with("shell:appsfolder\\");
+    let is_uri =
+        lower.starts_with("ms-settings:") || lower.starts_with("shell:") || lower.contains("://");
+    let missing_on_disk = !is_uri && !std::path::Path::new(path).exists();
+
     let inferred = aumid
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -480,11 +745,6 @@ pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
         .or_else(|| infer_windowsapps_aumid_from_path(path));
 
     if let Some(id) = inferred {
-        let lower = path.to_ascii_lowercase();
-        let is_protected_windowsapps = lower.contains("\\program files\\windowsapps\\");
-        let is_apps_folder = lower.starts_with("shell:appsfolder\\");
-        let is_uri = lower.starts_with("ms-settings:") || lower.starts_with("shell:");
-        let missing_on_disk = !is_uri && !std::path::Path::new(path).exists();
         if is_protected_windowsapps || is_apps_folder || missing_on_disk {
             let apps_uri = format!("shell:AppsFolder\\{}", id);
             shell_open(&apps_uri, None);
@@ -494,6 +754,12 @@ pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
     if let Some(updated) = resolve_moved_versioned_exe(path) {
         shell_open(&updated, args);
         return;
+    }
+    if missing_on_disk {
+        if let Some(healed) = heal_missing_pinned_path("", path) {
+            shell_open(&healed, args);
+            return;
+        }
     }
     shell_open(path, args);
 }
@@ -704,6 +970,48 @@ pub fn shortcut_has_custom_working_dir(lnk_path: &str, target_exe: &str) -> bool
             .to_ascii_lowercase();
         wd != target_parent
     }
+}
+
+/// Returns `true` when a `.lnk` shortcut carries Windows Shell properties that would be lost if
+/// unwrapped to its bare target `.exe`:
+/// - Custom `WorkingDirectory` ("Start in") differing from `target_exe`'s parent folder
+/// - `"Run as administrator"` elevation flag (`SLDF_RUNAS_USER`)
+/// - Non-default window `ShowCmd` (e.g. `SW_SHOWMAXIMIZED` or `SW_SHOWMINNOACTIVE`)
+pub fn shortcut_needs_direct_launch(lnk_path: &str, target_exe: &str) -> bool {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return false;
+    }
+    if shortcut_has_custom_working_dir(lnk_path, target_exe) {
+        return true;
+    }
+    unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(persist) = link.cast::<IPersistFile>() else {
+            return false;
+        };
+        let wide_lnk = to_wide(lnk_path);
+        if persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).is_err() {
+            return false;
+        }
+        // Preserve shortcuts configured with "Run as administrator"
+        if let Ok(data_list) = link.cast::<IShellLinkDataList>() {
+            if let Ok(flags) = data_list.GetFlags() {
+                if (flags & (SLDF_RUNAS_USER.0 as u32)) != 0 {
+                    return true;
+                }
+            }
+        }
+        // Preserve shortcuts configured to launch Maximized / Minimized
+        if let Ok(show_cmd) = link.GetShowCmd() {
+            if show_cmd != SW_SHOWNORMAL && show_cmd.0 != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Extracts the real executable filename from Squirrel/Electron shortcut arguments such as

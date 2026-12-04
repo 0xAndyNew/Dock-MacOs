@@ -3,7 +3,7 @@
 use macdock::config::persistence::{load_config, save_config};
 use macdock::platform::system_info::{set_launch_at_startup, set_launch_at_startup_for_path};
 use macdock::platform::taskbar::restore_windows_taskbar;
-use macdock::platform::{shell_open, to_wide};
+use macdock::platform::{shell_open_sync, to_wide};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE,
 };
 
-const APP_VERSION: &str = "0.10.13";
+const APP_VERSION: &str = "0.10.16";
 const EMBEDDED_MACDOCK_EXE: &[u8] = include_bytes!("../../target/release/macdock.exe");
 
 fn main() {
@@ -189,7 +189,7 @@ fn run_install() {
         MB_YESNO | MB_ICONINFORMATION,
     );
     if launch_ans == IDYES.0 {
-        shell_open(&app_exe.to_string_lossy(), None);
+        shell_open_sync(&app_exe.to_string_lossy(), None);
     }
 }
 

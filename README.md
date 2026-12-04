@@ -17,7 +17,7 @@
 
 Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github.com/0xAndyNew/Dock-MacOs/releases/latest)**:
 
-1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.13`).
+1. Tải **`MacDock-Setup.exe`** từ bản phát hành mới nhất (`v0.10.16`).
 2. Nhấn đúp để cài đặt (tự cài vào `%LOCALAPPDATA%\Programs\MacDock`, tạo shortcut Desktop / Start Menu, tùy chọn tự khởi động cùng Windows và hỗ trợ gỡ cài đặt chuẩn trong *Settings → Apps*).
 3. Không cần cài thêm Visual C++ Redistributable hay runtime ngoài.
 
@@ -41,7 +41,7 @@ Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github
 ### 3. Thay thế hoàn toàn Taskbar Windows 11
 - **Tự động ẩn hoàn toàn Taskbar Windows 11 & khởi động tức thì**: ẩn `Shell_TrayWnd` & `Shell_SecondaryTrayWnd` trên đa màn hình, bỏ độ trễ Startup Delay của Windows 11, giữ ẩn xuyên suốt lúc Restart/Shutdown khi bật tự khởi động, và **khôi phục nguyên trạng 100%** khi thoát, crash hoặc nhấn phím tắt khẩn cấp.
 - **Nút Windows Start** tích hợp ngay góc trái thanh Dock (click trái mở Start Menu tin cậy trên mọi cửa sổ, chuột phải mở menu nhanh Settings, Task Manager, Terminal, Explorer, Lock, Sleep, Restart, Shut Down).
-- **Tự phục hồi shortcut hỏng & chống trùng icon**: tự động nhận diện AUMID (`shell:AppsFolder\...`) cho ứng dụng Microsoft Store / UWP (Settings, Terminal, Calculator, Photos...), hỗ trợ Control Panel / MMC và tự sửa đường dẫn khi app Electron cập nhật phiên bản.
+- **Khởi chạy app 100% chuẩn Windows Explorer & tự phục hồi shortcut hỏng**: ủy quyền mở ứng dụng trực tiếp qua `explorer.exe` (`IShellDispatch2` + fallback `ShellExecuteExW` trên luồng nền STA), tự động nhận diện AUMID (`shell:AppsFolder\...`) cho ứng dụng Microsoft Store / UWP, tự chuyển đổi đường dẫn user & thư mục sau khi đổi tài khoản/reset Windows, tự thử tải lại icon sau khởi động và tự sửa đường dẫn khi app Electron cập nhật phiên bản.
 - **Control Center & Khay hệ thống (`^ System Tray`) tích hợp ngay trên Dock**:
   - Gom gọn đồng hồ, ngày tháng, tên ứng dụng đang mở, thanh chỉnh kích thước Dock, độ phóng đại, chế độ hiển thị, âm lượng hệ thống và Wi-Fi.
   - Khay ứng dụng chạy nền (`^`) hiển thị gọn gàng tên chuẩn và icon của UniKey, EVKey, Zalo, KeePass, Lightshot, OneDrive, Discord, NVIDIA...; click trái đánh thức/mở đúng cửa sổ ẩn hoặc bảng điều khiển mà không bật cảnh báo trùng tiến trình, chuột phải để Ghim vào Dock / Đóng / Force Quit, cùng nút **`Win Tray`** hỗ trợ cả Windows 11 tiếng Anh & tiếng Việt.
@@ -63,10 +63,10 @@ Tải file cài đặt duy nhất tại trang **[GitHub Releases](https://github
 - **Sắp xếp / Thêm / Gỡ trực tiếp & An toàn**:
   - Kéo ngang icon trên Dock để đổi vị trí; kéo ứng dụng đang chạy sang khu vực ghim để ghim nhanh (có hiệu ứng nảy xác nhận).
   - Kéo icon ra khỏi thanh Dock để gỡ ghim (`Remove`).
-  - Kéo thả file `.exe` / `.lnk` / thư mục từ Explorer hoặc Desktop vào Dock để ghim an toàn (luôn dùng `DROPEFFECT_LINK/COPY`, không bao giờ di chuyển/xóa file gốc); thả file lên icon app để mở bằng app đó; thả chính xác lên icon **Trash** sẽ luôn hiện hộp thoại xác nhận Recycle Bin và chặn các thư mục gốc hệ thống.
-  - Chuột phải chọn **`+ Add App to Dock...`** để thêm ứng dụng qua hộp thoại chuẩn Windows.
+  - Kéo thả file `.exe` / `.lnk` / `.url` / `.bat` / `.cmd` / `.msc` / thư mục từ Explorer hoặc Desktop vào Dock để ghim an toàn (luôn dùng `DROPEFFECT_LINK/COPY`, không bao giờ di chuyển/xóa file gốc); thả file lên icon app để mở bằng app đó; thả chính xác lên icon **Trash** sẽ luôn hiện hộp thoại xác nhận Recycle Bin và chặn các thư mục gốc hệ thống.
+  - Chuột phải chọn **`+ Add App to Dock...`** để thêm ứng dụng hoặc shortcut `.lnk` qua hộp thoại chuẩn Windows (giữ nguyên thuộc tính shortcut).
   - Kéo vạch ngăn cách dọc lên/xuống để thay đổi kích thước icon trực tiếp.
-- **Context Menu chuẩn macOS**: chuột phải lên ứng dụng để chuyển cửa sổ, mở cửa sổ mới, ghim/gỡ ghim, mở thư mục gốc, ẩn hoặc đóng ứng dụng (**giữ phím `Alt` để đổi `Quit` thành `Force Quit`**).
+- **Context Menu chuẩn macOS + Windows**: chuột phải lên ứng dụng để chuyển cửa sổ, mở cửa sổ mới, **Chạy với quyền Administrator (UAC)**, ghim/gỡ ghim, mở thư mục gốc, ẩn hoặc đóng ứng dụng (**giữ phím `Alt` để đổi `Quit` thành `Force Quit`**).
 
 ---
 
