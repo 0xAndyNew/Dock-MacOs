@@ -1373,12 +1373,61 @@ pub fn activate_running_tray_app_by_path(exe_path: &str) -> bool {
     activate_tray_item(&item)
 }
 
+/// Returns `true` when Windows' native System Tray overflow flyout
+/// (`TopLevelWindowForOverflowXamlIsland` on Win11 / `NotifyIconOverflowWindow` on Win10)
+/// is currently visible on screen.
+pub fn is_native_tray_overflow_visible() -> bool {
+    unsafe {
+        for &cls_name in &["TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"] {
+            let cls = to_wide(cls_name);
+            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+                if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Triggers Windows' native System Tray overflow chevron (`Show Hidden Icons` UIA chevron / `Win + B`).
 pub fn open_native_tray_overflow() {
     if invoke_tray_chevron() {
         return;
     }
     send_key_chord(&[VK_LWIN, VK_B]);
+}
+
+/// Opens (or toggles closed) Windows' native System Tray overflow flyout reliably from a Dock click:
+/// runs on a short-lived background STA thread AFTER `WM_LBUTTONUP` drains so the Dock UI thread
+/// never stalls and the trailing mouse-up never immediately dismisses Explorer's XAML flyout.
+pub fn open_native_tray_overflow_reliable(dock_hwnd: HWND) {
+    let hwnd_raw = dock_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let com_ok = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+            .is_ok()
+        };
+        if !invoke_tray_chevron() {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(HWND(
+                    hwnd_raw as *mut _,
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            send_key_chord(&[VK_LWIN, VK_B]);
+        }
+        if com_ok {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    });
 }
 
 /// Finds all running PIDs belonging to a discovered System Tray app (matches all processes

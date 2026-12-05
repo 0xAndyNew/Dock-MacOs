@@ -20,7 +20,7 @@ use crate::platform::taskbar::{
 };
 use crate::platform::tray_bridge::{
     activate_running_tray_app_by_path, activate_tray_item, force_quit_tray_item, invoke_tray_icon,
-    quit_tray_item,
+    is_native_tray_overflow_visible, open_native_tray_overflow_reliable, quit_tray_item,
 };
 use crate::platform::window_tracker::{
     any_visible_window_on_monitor, any_window_overlaps_or_fullscreen,
@@ -157,6 +157,7 @@ pub struct DockApp {
     delayed_refresh_at: Option<Instant>,
     fullscreen_suppressed: bool,
     input_hwnd_hidden: bool,
+    tray_overflow_open_on_press: bool,
     /// `(hwnd, slot_idx, whole_rect, visible_rect, when)` recorded when a Dock click requests minimize.
     /// Genie ONLY launches once Windows confirms minimize via `EVENT_SYSTEM_MINIMIZESTART` (exact Muelle!),
     /// so an app that refuses/blocks minimizing NEVER plays a fake Genie animation!
@@ -337,6 +338,7 @@ impl DockApp {
                 delayed_refresh_at: None,
                 fullscreen_suppressed: false,
                 input_hwnd_hidden: false,
+                tray_overflow_open_on_press: false,
                 pending_dock_minimizes: Vec::new(),
                 calmed_windows: Vec::new(),
                 startup_guard_until: Instant::now() + Duration::from_secs(12),
@@ -1570,6 +1572,9 @@ impl DockApp {
 
         // 2. Always resolve live cursor slot right on click (never rely on stale WM_MOUSEMOVE!)
         let Some(hidx) = self.resolve_slot_at_cursor(pt) else { return };
+        self.tray_overflow_open_on_press =
+            matches!(self.state.slots.get(hidx), Some(DockSlotItem::SystemTray))
+                && is_native_tray_overflow_visible();
         self.state.pressed_slot = Some(hidx);
         self.set_high_fps(true);
         unsafe {
@@ -1738,14 +1743,15 @@ impl DockApp {
                 self.toggle_spotlight();
             }
             DockSlotItem::SystemTray => {
-                if self.tray_popup.is_visible() {
-                    self.tray_popup.hide();
-                } else {
-                    self.control_center.hide();
-                    let (ax, ay) = self.slot_screen_top_center(hidx);
-                    let mon = self.state.active_monitor();
-                    self.tray_popup
-                        .show(ax, ay, mon.bounds, mon.dpi, self.state.dark_mode);
+                self.control_center.hide();
+                self.tray_popup.hide();
+                self.context_menu.hide();
+                self.stacks_popup.hide();
+                let was_open = std::mem::replace(&mut self.tray_overflow_open_on_press, false);
+                // If Explorer already dismissed the native overflow flyout on WM_LBUTTONDOWN,
+                // keep it closed (exact Windows Taskbar chevron toggle feel); otherwise toggle it!
+                if !was_open || is_native_tray_overflow_visible() {
+                    open_native_tray_overflow_reliable(self.input_hwnd);
                 }
             }
             DockSlotItem::ControlMenu => {
@@ -2930,17 +2936,10 @@ impl DockApp {
                         mon.dpi,
                     );
                 }
-                UiCommand::OpenTrayPopup { screen_x, screen_y } => {
-                    let mon = monitor_at_point(&self.state.monitors, screen_x, screen_y)
-                        .cloned()
-                        .unwrap_or_else(|| self.state.active_monitor());
-                    self.tray_popup.show(
-                        screen_x,
-                        screen_y,
-                        mon.bounds,
-                        mon.dpi,
-                        self.state.dark_mode,
-                    );
+                UiCommand::OpenTrayPopup { .. } => {
+                    self.control_center.hide();
+                    self.tray_popup.hide();
+                    open_native_tray_overflow_reliable(self.input_hwnd);
                 }
                 UiCommand::OpenControlCenter { screen_x, screen_y } => {
                     let mon = monitor_at_point(&self.state.monitors, screen_x, screen_y)
