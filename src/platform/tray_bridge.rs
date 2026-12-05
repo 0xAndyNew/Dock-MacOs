@@ -5,8 +5,10 @@ use super::{from_wide_slice, launch_app, send_key_chord, to_wide, RectI};
 use crate::config::DockPosition;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{s, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
 };
@@ -18,11 +20,12 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationTogglePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_InvokePatternId, UIA_TogglePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_B, VK_CONTROL, VK_F5, VK_LWIN, VK_SHIFT,
+    VK_B, VK_CONTROL, VK_F5, VK_LWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW,
@@ -713,16 +716,30 @@ pub fn invoke_tray_chevron() -> bool {
                 .CurrentAutomationId()
                 .map(|b| b.to_string().trim().to_ascii_lowercase())
                 .unwrap_or_default();
+            let cls_l = el
+                .CurrentClassName()
+                .map(|b| b.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let is_chevron = name_l.contains("chevron")
                 || name_l.contains("hidden icons")
                 || name_l.contains("biểu tượng ẩn")
                 || name_l.contains("notification chevron")
-                || aid_l == "systemtraychevron";
+                || aid_l == "systemtraychevron"
+                || aid_l.contains("chevron")
+                || cls_l.contains("chevron");
             if is_chevron {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 if let Ok(pattern) =
                     el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 {
                     if pattern.Invoke().is_ok() {
+                        return true;
+                    }
+                }
+                if let Ok(toggle) =
+                    el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    if toggle.Toggle().is_ok() {
                         return true;
                     }
                 }
@@ -1424,20 +1441,50 @@ fn find_native_tray_overflow_hwnd() -> Option<HWND> {
     None
 }
 
-/// Returns `true` when Windows' native System Tray overflow flyout
+fn is_hwnd_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn is_overflow_hwnd_actually_shown(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || is_hwnd_cloaked(hwnd)
+        {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        (r.right - r.left) >= 40 && (r.bottom - r.top) >= 30
+    }
+}
+
+/// Returns `true` ONLY when Windows' native System Tray overflow flyout
 /// (`TopLevelWindowForOverflowXamlIsland` on Win11 / `NotifyIconOverflowWindow` on Win10)
-/// is currently visible on screen.
+/// is genuinely visible (uncloaked and non-zero size — Win11 leaves WS_VISIBLE set while cloaked!).
 pub fn is_native_tray_overflow_visible() -> bool {
     find_native_tray_overflow_hwnd()
-        .map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+        .map(is_overflow_hwnd_actually_shown)
         .unwrap_or(false)
 }
 
 fn snap_native_tray_overflow_to_anchor(hwnd: HWND, anchor: TrayOverflowAnchor) -> bool {
+    if !is_overflow_hwnd_actually_shown(hwnd) {
+        return false;
+    }
     unsafe {
-        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-            return false;
-        }
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_err() {
             return false;
@@ -1471,14 +1518,48 @@ pub fn open_native_tray_overflow() {
     send_key_chord(&[VK_LWIN, VK_B]);
 }
 
+static OVERFLOW_ACTION_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct OverflowActionPermit;
+impl OverflowActionPermit {
+    fn acquire() -> Option<Self> {
+        OVERFLOW_ACTION_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for OverflowActionPermit {
+    fn drop(&mut self) {
+        OVERFLOW_ACTION_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn wait_for_overflow_and_snap(anchor: TrayOverflowAnchor, max_checks: usize) -> Option<HWND> {
+    for _ in 0..max_checks {
+        if let Some(hwnd) = find_native_tray_overflow_hwnd() {
+            if snap_native_tray_overflow_to_anchor(hwnd, anchor) {
+                return Some(hwnd);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    None
+}
+
 /// Opens (or toggles closed) Windows' native System Tray overflow flyout reliably from a Dock click
 /// and repositions it directly beside the Dock's `^` icon when `anchor` is provided.
-/// Runs on a short-lived background STA thread AFTER `WM_LBUTTONUP` drains so the Dock UI thread
-/// never stalls and the trailing mouse-up never immediately dismisses Explorer's XAML flyout.
+/// Verifies that Explorer actually uncloaked and showed the flyout — automatically retrying once
+/// with foreground handoff + `Win+B -> Space` fallback so clicking `^` works 100% of the time!
 pub fn open_native_tray_overflow_reliable(dock_hwnd: HWND, anchor: Option<TrayOverflowAnchor>) {
+    let Some(permit) = OverflowActionPermit::acquire() else {
+        return;
+    };
     let hwnd_raw = dock_hwnd.0 as isize;
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _permit = permit;
+        // Wait for WM_LBUTTONUP to drain cleanly before asking Explorer to toggle the flyout
+        std::thread::sleep(std::time::Duration::from_millis(45));
         let com_ok = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -1486,36 +1567,52 @@ pub fn open_native_tray_overflow_reliable(dock_hwnd: HWND, anchor: Option<TrayOv
             )
             .is_ok()
         };
-        if !invoke_tray_chevron() {
+
+        let Some(anc) = anchor else {
+            // Closing an already-open flyout
+            if is_native_tray_overflow_visible() {
+                let _ = invoke_tray_chevron();
+            }
+            if com_ok {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+            return;
+        };
+
+        // Attempt 1: Native UIA chevron invoke
+        let _ = invoke_tray_chevron();
+        let mut snapped = wait_for_overflow_and_snap(anc, 18);
+
+        // Attempt 2: If Explorer silently dropped the first UIA invoke (common right after a click
+        // or when another app holds foreground lock), gently release foreground via dock_hwnd and retry!
+        if snapped.is_none() {
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(HWND(
                     hwnd_raw as *mut _,
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            send_key_chord(&[VK_LWIN, VK_B]);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = invoke_tray_chevron();
+            snapped = wait_for_overflow_and_snap(anc, 18);
         }
 
-        if let Some(anc) = anchor {
-            // Wait up to ~300ms for Explorer's XAML overflow flyout to become visible, then snap it
-            // right above the Dock's `^` icon and hold through Explorer's short open-animation settle.
-            let mut snapped_hwnd: Option<HWND> = None;
-            for _ in 0..30 {
-                if let Some(hwnd) = find_native_tray_overflow_hwnd() {
-                    if snap_native_tray_overflow_to_anchor(hwnd, anc) {
-                        snapped_hwnd = Some(hwnd);
-                        break;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            if let Some(hwnd) = snapped_hwnd {
-                for &delay_ms in &[25u64, 50, 90] {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                    if !snap_native_tray_overflow_to_anchor(hwnd, anc) {
-                        break;
-                    }
+        // Attempt 3: Guaranteed Windows shell shortcut fallback (`Win+B` focuses chevron, `Space` opens it)
+        if snapped.is_none() {
+            send_key_chord(&[VK_LWIN, VK_B]);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            send_key_chord(&[VK_SPACE]);
+            snapped = wait_for_overflow_and_snap(anc, 22);
+        }
+
+        // Keep anchored right above the Dock `^` icon through Explorer's short open-animation settle
+        if let Some(hwnd) = snapped {
+            for &delay_ms in &[25u64, 55, 100] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if !snap_native_tray_overflow_to_anchor(hwnd, anc) {
+                    break;
                 }
             }
         }

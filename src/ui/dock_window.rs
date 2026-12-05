@@ -873,7 +873,7 @@ impl DockApp {
                     continue;
                 }
                 let dist = (main - slot.center_main).abs();
-                let reach = slot.visual_size * 0.5 + half_gap;
+                let reach = slot.visual_size.max(layout.effective_base_size) * 0.5 + half_gap;
                 if dist <= reach && best.map_or(true, |(_, d)| dist < d) {
                     best = Some((i, dist));
                 }
@@ -1076,12 +1076,26 @@ impl DockApp {
             return;
         }
 
-        // Non-draggable icon press (Start Menu, Control Center, Folder Stack, Trash, MinimizedWindow)
+        // Non-draggable icon press (Start Menu, Control Center, Folder Stack, Trash, MinimizedWindow, SystemTray)
         if let Some(pressed_idx) = pressed {
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt).is_ok() } && self.input_bounds.contains(pt.x, pt.y) {
                 let current_slot = self.resolve_slot_at_cursor(pt);
-                if current_slot.is_none() || current_slot == Some(pressed_idx) {
+                let still_near_pressed = self
+                    .state
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.slots.get(pressed_idx).map(|s| (s.center_main, l.effective_base_size)))
+                    .map(|(cm, base)| {
+                        let (lx, ly) = self.screen_to_visual_dips(pt);
+                        let main = match self.state.config.position {
+                            DockPosition::Bottom => lx,
+                            DockPosition::Left | DockPosition::Right => ly,
+                        };
+                        (main - cm).abs() <= base * 0.72
+                    })
+                    .unwrap_or(false);
+                if current_slot.is_none() || current_slot == Some(pressed_idx) || still_near_pressed {
                     self.activate_slot_click(pressed_idx);
                 }
             }
