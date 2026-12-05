@@ -475,3 +475,41 @@ fn tray_restore_scorer_rejects_blank_hidden_owner_windows_for_evkey_and_unikey()
     );
     assert!(evkey_dialog.is_some());
 }
+
+#[test]
+fn native_tray_overflow_anchors_directly_above_dock_chevron_and_clamps_to_monitor() {
+    use macdock::config::DockPosition;
+    use macdock::platform::tray_bridge::{compute_tray_overflow_pos, TrayOverflowAnchor};
+    use macdock::platform::RectI;
+
+    let mon = RectI::new(0, 0, 1920, 1080);
+
+    // Bottom Dock: flyout centers horizontally over the `^` button and sits 10px above pill top
+    let (x, y) = compute_tray_overflow_pos(
+        TrayOverflowAnchor {
+            anchor_x: 1120,
+            anchor_y: 1004,
+            monitor_bounds: mon,
+            dpi: 96,
+            position: DockPosition::Bottom,
+        },
+        240,
+        112,
+    );
+    assert_eq!(x, 1000);
+    assert_eq!(y, 882);
+
+    // Near right screen edge: clamps cleanly inside monitor bounds with 8px margin
+    let (x_edge, _) = compute_tray_overflow_pos(
+        TrayOverflowAnchor {
+            anchor_x: 1890,
+            anchor_y: 1004,
+            monitor_bounds: mon,
+            dpi: 96,
+            position: DockPosition::Bottom,
+        },
+        240,
+        112,
+    );
+    assert_eq!(x_edge, 1920 - 240 - 8);
+}

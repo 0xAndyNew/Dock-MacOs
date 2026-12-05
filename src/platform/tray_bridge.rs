@@ -2,10 +2,11 @@ use super::window_tracker::{
     focus_window, force_quit_pids, friendly_app_name, query_process_aumid, query_process_exe_path,
 };
 use super::{from_wide_slice, launch_app, send_key_chord, to_wide, RectI};
+use crate::config::DockPosition;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{s, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
 };
@@ -25,10 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW,
-    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindow,
-    ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const TRAY_HOST_CLASSES: [&str; 3] = [
@@ -1373,21 +1375,92 @@ pub fn activate_running_tray_app_by_path(exe_path: &str) -> bool {
     activate_tray_item(&item)
 }
 
-/// Returns `true` when Windows' native System Tray overflow flyout
-/// (`TopLevelWindowForOverflowXamlIsland` on Win11 / `NotifyIconOverflowWindow` on Win10)
-/// is currently visible on screen.
-pub fn is_native_tray_overflow_visible() -> bool {
+#[derive(Debug, Clone, Copy)]
+pub struct TrayOverflowAnchor {
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub monitor_bounds: RectI,
+    pub dpi: u32,
+    pub position: DockPosition,
+}
+
+/// Computes the clamped screen `(left, top)` position to dock Windows' native System Tray
+/// overflow flyout right beside the Dock's `^` icon (centered directly above it for Bottom Dock).
+pub fn compute_tray_overflow_pos(
+    anchor: TrayOverflowAnchor,
+    flyout_w: i32,
+    flyout_h: i32,
+) -> (i32, i32) {
+    let scale = (anchor.dpi as f32 / 96.0).max(1.0);
+    let gap = (10.0 * scale).round() as i32;
+    let margin = (8.0 * scale).round() as i32;
+    let mon = anchor.monitor_bounds;
+    let max_x = (mon.right - flyout_w - margin).max(mon.left + margin);
+    let max_y = (mon.bottom - flyout_h - margin).max(mon.top + margin);
+
+    let (raw_x, raw_y) = match anchor.position {
+        DockPosition::Bottom => (anchor.anchor_x - flyout_w / 2, anchor.anchor_y - flyout_h - gap),
+        DockPosition::Left => (anchor.anchor_x + gap, anchor.anchor_y - flyout_h / 2),
+        DockPosition::Right => (anchor.anchor_x - flyout_w - gap, anchor.anchor_y - flyout_h / 2),
+    };
+
+    (
+        raw_x.clamp(mon.left + margin, max_x),
+        raw_y.clamp(mon.top + margin, max_y),
+    )
+}
+
+fn find_native_tray_overflow_hwnd() -> Option<HWND> {
     unsafe {
         for &cls_name in &["TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"] {
             let cls = to_wide(cls_name);
             if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
-                    return true;
+                if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+                    return Some(hwnd);
                 }
             }
         }
     }
-    false
+    None
+}
+
+/// Returns `true` when Windows' native System Tray overflow flyout
+/// (`TopLevelWindowForOverflowXamlIsland` on Win11 / `NotifyIconOverflowWindow` on Win10)
+/// is currently visible on screen.
+pub fn is_native_tray_overflow_visible() -> bool {
+    find_native_tray_overflow_hwnd()
+        .map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+        .unwrap_or(false)
+}
+
+fn snap_native_tray_overflow_to_anchor(hwnd: HWND, anchor: TrayOverflowAnchor) -> bool {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w < 40 || h < 30 {
+            return false;
+        }
+        let (dx, dy) = compute_tray_overflow_pos(anchor, w, h);
+        if (r.left - dx).abs() > 2 || (r.top - dy).abs() > 2 {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                dx,
+                dy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        true
+    }
 }
 
 /// Triggers Windows' native System Tray overflow chevron (`Show Hidden Icons` UIA chevron / `Win + B`).
@@ -1398,10 +1471,11 @@ pub fn open_native_tray_overflow() {
     send_key_chord(&[VK_LWIN, VK_B]);
 }
 
-/// Opens (or toggles closed) Windows' native System Tray overflow flyout reliably from a Dock click:
-/// runs on a short-lived background STA thread AFTER `WM_LBUTTONUP` drains so the Dock UI thread
+/// Opens (or toggles closed) Windows' native System Tray overflow flyout reliably from a Dock click
+/// and repositions it directly beside the Dock's `^` icon when `anchor` is provided.
+/// Runs on a short-lived background STA thread AFTER `WM_LBUTTONUP` drains so the Dock UI thread
 /// never stalls and the trailing mouse-up never immediately dismisses Explorer's XAML flyout.
-pub fn open_native_tray_overflow_reliable(dock_hwnd: HWND) {
+pub fn open_native_tray_overflow_reliable(dock_hwnd: HWND, anchor: Option<TrayOverflowAnchor>) {
     let hwnd_raw = dock_hwnd.0 as isize;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(35));
@@ -1422,6 +1496,30 @@ pub fn open_native_tray_overflow_reliable(dock_hwnd: HWND) {
             std::thread::sleep(std::time::Duration::from_millis(15));
             send_key_chord(&[VK_LWIN, VK_B]);
         }
+
+        if let Some(anc) = anchor {
+            // Wait up to ~300ms for Explorer's XAML overflow flyout to become visible, then snap it
+            // right above the Dock's `^` icon and hold through Explorer's short open-animation settle.
+            let mut snapped_hwnd: Option<HWND> = None;
+            for _ in 0..30 {
+                if let Some(hwnd) = find_native_tray_overflow_hwnd() {
+                    if snap_native_tray_overflow_to_anchor(hwnd, anc) {
+                        snapped_hwnd = Some(hwnd);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some(hwnd) = snapped_hwnd {
+                for &delay_ms in &[25u64, 50, 90] {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    if !snap_native_tray_overflow_to_anchor(hwnd, anc) {
+                        break;
+                    }
+                }
+            }
+        }
+
         if com_ok {
             unsafe {
                 windows::Win32::System::Com::CoUninitialize();

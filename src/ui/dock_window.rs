@@ -21,6 +21,7 @@ use crate::platform::taskbar::{
 use crate::platform::tray_bridge::{
     activate_running_tray_app_by_path, activate_tray_item, force_quit_tray_item, invoke_tray_icon,
     is_native_tray_overflow_visible, open_native_tray_overflow_reliable, quit_tray_item,
+    TrayOverflowAnchor,
 };
 use crate::platform::window_tracker::{
     any_visible_window_on_monitor, any_window_overlaps_or_fullscreen,
@@ -1750,8 +1751,21 @@ impl DockApp {
                 let was_open = std::mem::replace(&mut self.tray_overflow_open_on_press, false);
                 // If Explorer already dismissed the native overflow flyout on WM_LBUTTONDOWN,
                 // keep it closed (exact Windows Taskbar chevron toggle feel); otherwise toggle it!
-                if !was_open || is_native_tray_overflow_visible() {
-                    open_native_tray_overflow_reliable(self.input_hwnd);
+                if !was_open {
+                    let (ax, ay) = self.slot_screen_anchor_for_flyout(hidx);
+                    let mon = self.state.active_monitor();
+                    open_native_tray_overflow_reliable(
+                        self.input_hwnd,
+                        Some(TrayOverflowAnchor {
+                            anchor_x: ax,
+                            anchor_y: ay,
+                            monitor_bounds: mon.bounds,
+                            dpi: mon.dpi,
+                            position: self.state.config.position,
+                        }),
+                    );
+                } else if is_native_tray_overflow_visible() {
+                    open_native_tray_overflow_reliable(self.input_hwnd, None);
                 }
             }
             DockSlotItem::ControlMenu => {
@@ -2936,10 +2950,22 @@ impl DockApp {
                         mon.dpi,
                     );
                 }
-                UiCommand::OpenTrayPopup { .. } => {
+                UiCommand::OpenTrayPopup { screen_x, screen_y } => {
                     self.control_center.hide();
                     self.tray_popup.hide();
-                    open_native_tray_overflow_reliable(self.input_hwnd);
+                    let mon = monitor_at_point(&self.state.monitors, screen_x, screen_y)
+                        .cloned()
+                        .unwrap_or_else(|| self.state.active_monitor());
+                    open_native_tray_overflow_reliable(
+                        self.input_hwnd,
+                        Some(TrayOverflowAnchor {
+                            anchor_x: screen_x,
+                            anchor_y: screen_y,
+                            monitor_bounds: mon.bounds,
+                            dpi: mon.dpi,
+                            position: self.state.config.position,
+                        }),
+                    );
                 }
                 UiCommand::OpenControlCenter { screen_x, screen_y } => {
                     let mon = monitor_at_point(&self.state.monitors, screen_x, screen_y)
@@ -3002,6 +3028,30 @@ impl DockApp {
             }
         }
         self.slot_screen_center(idx)
+    }
+
+    fn slot_screen_anchor_for_flyout(&self, idx: usize) -> (i32, i32) {
+        if let (Some(pill), Some(layout)) = (self.last_pill_dips, &self.state.layout) {
+            if let Some(slot) = layout.slots.get(idx) {
+                let r = compute_slot_rect(pill, *slot, self.state.config.position);
+                let cx =
+                    self.win_bounds.left + (((r.left + r.right) * 0.5) * self.dpi_scale) as i32;
+                let cy =
+                    self.win_bounds.top + (((r.top + r.bottom) * 0.5) * self.dpi_scale) as i32;
+                return match self.state.config.position {
+                    DockPosition::Bottom => {
+                        (cx, self.win_bounds.top + (pill.top * self.dpi_scale) as i32)
+                    }
+                    DockPosition::Left => {
+                        (self.win_bounds.left + (pill.right * self.dpi_scale) as i32, cy)
+                    }
+                    DockPosition::Right => {
+                        (self.win_bounds.left + (pill.left * self.dpi_scale) as i32, cy)
+                    }
+                };
+            }
+        }
+        self.slot_screen_top_center(idx)
     }
 
     fn monitor_bounds_for_rect(&self, r: RectI) -> RectI {
