@@ -23,8 +23,9 @@ use crate::platform::tray_bridge::{
     quit_tray_item,
 };
 use crate::platform::window_tracker::{
-    any_visible_window_on_monitor, any_window_overlaps_or_fullscreen, focus_app_windows,
-    focus_window, force_quit_pids, friendly_app_name, get_window_flight_rects, hide_app_windows,
+    any_visible_window_on_monitor, any_window_overlaps_or_fullscreen,
+    clear_pending_winevent_coalesce, focus_app_windows, focus_window, force_quit_pids,
+    friendly_app_name, get_window_flight_rects, hide_app_windows,
     is_any_fullscreen_game_foreground, is_fullscreen_game_on_monitor, is_group_foreground_live,
     is_window_minimized_live, is_window_valid_live, live_foreground_on_monitor,
     live_foreground_overlaps_rect, minimize_window, normalize_app_key, query_process_aumid,
@@ -69,12 +70,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WindowFromPoint, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
-    IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_FRAME: usize = 1;
@@ -151,6 +153,8 @@ pub struct DockApp {
     last_frame: Instant,
     high_fps_active: bool,
     pending_window_refresh: bool,
+    last_window_poll: Instant,
+    delayed_refresh_at: Option<Instant>,
     fullscreen_suppressed: bool,
     input_hwnd_hidden: bool,
     /// `(hwnd, slot_idx, whole_rect, visible_rect, when)` recorded when a Dock click requests minimize.
@@ -329,6 +333,8 @@ impl DockApp {
                 last_frame: Instant::now(),
                 high_fps_active: true,
                 pending_window_refresh: false,
+                last_window_poll: Instant::now(),
+                delayed_refresh_at: None,
                 fullscreen_suppressed: false,
                 input_hwnd_hidden: false,
                 pending_dock_minimizes: Vec::new(),
@@ -1322,7 +1328,9 @@ impl DockApp {
 
         if self.pending_window_refresh {
             self.pending_window_refresh = false;
+            clear_pending_winevent_coalesce();
             self.state.refresh_windows();
+            self.last_window_poll = Instant::now();
             let valid_hwnds: Vec<isize> = self.state.windows.iter().map(|w| w.hwnd).collect();
             self.zoom_animator.retain_snapshots(&valid_hwnds);
             self.sync_calmed_windows();
@@ -1408,9 +1416,14 @@ impl DockApp {
         }
 
         let zoom_active = self.zoom_animator.step_and_render();
+        if self.zoom_animator.take_just_restored() {
+            self.pending_window_refresh = true;
+            self.schedule_delayed_window_refresh(220);
+        }
 
         if !active
             && !zoom_active
+            && !self.pending_window_refresh
             && !self.state.mouse_over_dock
             && self.state.internal_drag.is_none()
             && self.state.resize_drag.is_none()
@@ -1421,6 +1434,14 @@ impl DockApp {
         }
     }
 
+    fn schedule_delayed_window_refresh(&mut self, delay_ms: u64) {
+        let target = Instant::now() + Duration::from_millis(delay_ms);
+        self.delayed_refresh_at = Some(match self.delayed_refresh_at {
+            Some(existing) if existing > target => existing,
+            _ => target,
+        });
+    }
+
     fn tick_poll(&mut self) {
         self.state.poll_background_status();
         if self.state.config.hide_windows_taskbar {
@@ -1428,8 +1449,30 @@ impl DockApp {
         }
         // Check auto-hide & multi-monitor even while idle
         self.evaluate_autohide_and_monitors();
+
+        let now = Instant::now();
+        if let Some(due) = self.delayed_refresh_at {
+            if now >= due {
+                self.delayed_refresh_at = None;
+                self.pending_window_refresh = true;
+            }
+        }
+
         if self.pending_window_refresh {
             self.tick_frame();
+            return;
+        }
+
+        // Lightweight periodic safety sync (~850ms): catches late uncloaks, async minimize/restore
+        // transitions, or UWP window state changes even if Windows didn't emit a follow-up WinEvent.
+        if now.duration_since(self.last_window_poll) >= Duration::from_millis(850) {
+            self.last_window_poll = now;
+            if self.state.refresh_windows_if_changed() {
+                let valid_hwnds: Vec<isize> = self.state.windows.iter().map(|w| w.hwnd).collect();
+                self.zoom_animator.retain_snapshots(&valid_hwnds);
+                self.sync_calmed_windows();
+                self.tick_frame();
+            }
         }
     }
 
@@ -1607,36 +1650,58 @@ impl DockApp {
                 let handled_live =
                     !windows.is_empty() && self.activate_or_toggle_app_windows(hidx, &windows);
                 if !handled_live {
-                    let app_path = app.path.clone();
-                    if crate::platform::tray_bridge::is_tray_only_single_instance_utility(&app_path) {
-                        // Wake single-instance tray utilities (UniKey, EVKey, Lightshot, KeePass, IDM)
-                        // on a background STA thread; if not running, launch natively via Explorer!
-                        let app_args = app.args.clone();
-                        let app_aumid = app.aumid.clone();
-                        self.state.start_launch_bounce(&app_key);
-                        self.pending_window_refresh = true;
-                        self.set_high_fps(true);
-                        std::thread::spawn(move || {
-                            let com_ok = unsafe {
-                                windows::Win32::System::Com::CoInitializeEx(
-                                    None,
-                                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                                )
-                                .is_ok()
-                            };
-                            if !activate_running_tray_app_by_path(&app_path) {
-                                launch_app(&app_path, app_args.as_deref(), app_aumid.as_deref());
+                    // Refresh live windows once before launching in case a window was just created or replaced
+                    self.state.refresh_windows();
+                    self.last_window_poll = Instant::now();
+                    let refreshed_slot = self.state.slots.iter().enumerate().find_map(|(i, s)| {
+                        if let DockSlotItem::PinnedApp {
+                            app_key: k,
+                            windows: ws,
+                            ..
+                        } = s
+                        {
+                            if *k == app_key && !ws.is_empty() {
+                                return Some((i, ws.clone()));
                             }
-                            if com_ok {
-                                unsafe {
-                                    windows::Win32::System::Com::CoUninitialize();
-                                }
-                            }
-                        });
+                        }
+                        None
+                    });
+                    if let Some((new_idx, fresh_windows)) = refreshed_slot {
+                        let _ = self.activate_or_toggle_app_windows(new_idx, &fresh_windows);
                     } else {
-                        self.state.start_launch_bounce(&app_key);
-                        self.set_high_fps(true);
-                        launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
+                        let app_path = app.path.clone();
+                        if crate::platform::tray_bridge::is_tray_only_single_instance_utility(&app_path) {
+                            // Wake single-instance tray utilities (UniKey, EVKey, Lightshot, KeePass, IDM)
+                            // on a background STA thread; if not running, launch natively via Explorer!
+                            let app_args = app.args.clone();
+                            let app_aumid = app.aumid.clone();
+                            self.state.start_launch_bounce(&app_key);
+                            self.pending_window_refresh = true;
+                            self.schedule_delayed_window_refresh(300);
+                            self.set_high_fps(true);
+                            std::thread::spawn(move || {
+                                let com_ok = unsafe {
+                                    windows::Win32::System::Com::CoInitializeEx(
+                                        None,
+                                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                                    )
+                                    .is_ok()
+                                };
+                                if !activate_running_tray_app_by_path(&app_path) {
+                                    launch_app(&app_path, app_args.as_deref(), app_aumid.as_deref());
+                                }
+                                if com_ok {
+                                    unsafe {
+                                        windows::Win32::System::Com::CoUninitialize();
+                                    }
+                                }
+                            });
+                        } else {
+                            self.state.start_launch_bounce(&app_key);
+                            self.set_high_fps(true);
+                            launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
+                            self.schedule_delayed_window_refresh(300);
+                        }
                     }
                 }
             }
@@ -1667,6 +1732,7 @@ impl DockApp {
                     focus_window(window.hwnd);
                 }
                 self.pending_window_refresh = true;
+                self.schedule_delayed_window_refresh(220);
             }
             DockSlotItem::Spotlight => {
                 self.toggle_spotlight();
@@ -2434,21 +2500,28 @@ impl DockApp {
 
         for cmd in cmds {
             match cmd {
-                UiCommand::FocusWindow(h) => focus_window(h),
+                UiCommand::FocusWindow(h) => {
+                    focus_window(h);
+                    self.pending_window_refresh = true;
+                    self.schedule_delayed_window_refresh(220);
+                }
                 UiCommand::LaunchNewInstance { path, args } => {
                     let key = normalize_app_key(&path);
                     self.state.start_launch_bounce(&key);
                     launch_app(&path, args.as_deref(), None);
+                    self.schedule_delayed_window_refresh(300);
                 }
                 UiCommand::LaunchApp { path, args, aumid } => {
                     let key = normalize_app_key(&path);
                     self.state.start_launch_bounce(&key);
                     launch_app(&path, args.as_deref(), aumid.as_deref());
+                    self.schedule_delayed_window_refresh(300);
                 }
                 UiCommand::LaunchAppAsAdmin { path, args } => {
                     let key = normalize_app_key(&path);
                     self.state.start_launch_bounce(&key);
                     launch_app_as_admin(&path, args.as_deref());
+                    self.schedule_delayed_window_refresh(300);
                 }
                 UiCommand::KeepInDock { name, path, aumid } => {
                     let candidate = build_pinned_app_from_running(&name, &path, aumid);
@@ -2533,6 +2606,7 @@ impl DockApp {
                         focus_window(h);
                     }
                     self.pending_window_refresh = true;
+                    self.schedule_delayed_window_refresh(220);
                 }
                 UiCommand::CloseWindow(h) => {
                     quit_app_windows(&[h]);
@@ -2989,6 +3063,7 @@ impl DockApp {
                 focus_window(first_hwnd);
             }
             self.pending_window_refresh = true;
+            self.schedule_delayed_window_refresh(220);
         } else if is_foreground {
             // Clicking the currently focused frontmost app minimizes ALL of its visible windows!
             // Record pre-minimize rects & Dock slot FIRST, then request real minimize; Genie ONLY
@@ -3022,16 +3097,19 @@ impl DockApp {
                 }
             }
             self.pending_window_refresh = true;
+            self.schedule_delayed_window_refresh(220);
             self.set_high_fps(true);
         } else {
             // App is visible in the background -> bring cleanly to front!
             focus_app_windows(&live_hwnds);
             self.pending_window_refresh = true;
+            self.schedule_delayed_window_refresh(220);
         }
         true
     }
 
     fn on_win_event(&mut self, event: u32, hwnd_val: isize) {
+        clear_pending_winevent_coalesce();
         if event == EVENT_SYSTEM_MINIMIZESTART && hwnd_val != 0 {
             if self.state.config.window_zoom_animation {
                 // Exact Muelle event-driven Genie: ONLY runs once Windows confirms real minimize!
@@ -3100,6 +3178,9 @@ impl DockApp {
             }
         }
         self.pending_window_refresh = true;
+        if event != EVENT_OBJECT_LOCATIONCHANGE {
+            self.schedule_delayed_window_refresh(220);
+        }
         self.set_high_fps(true);
     }
 

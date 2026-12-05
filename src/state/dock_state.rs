@@ -271,7 +271,38 @@ impl DockState {
     }
 
     pub fn refresh_windows(&mut self) {
-        let new_windows = enumerate_app_windows();
+        let _ = self.apply_window_snapshot(enumerate_app_windows(), true);
+    }
+
+    /// Lightweight periodic sync: enumerates live windows and only rebuilds Dock slots
+    /// when the tracked window list, minimized state, foreground state, or titles changed.
+    pub fn refresh_windows_if_changed(&mut self) -> bool {
+        self.apply_window_snapshot(enumerate_app_windows(), false)
+    }
+
+    fn apply_window_snapshot(&mut self, new_windows: Vec<TrackedWindow>, force_rebuild: bool) -> bool {
+        let fg_info = get_foreground_app_info();
+        let fg_changed = match &fg_info {
+            Some((name, fg_hwnd, fg_pid)) => {
+                *fg_hwnd != self.foreground_hwnd
+                    || *fg_pid != self.foreground_pid
+                    || *name != self.foreground_app_name
+            }
+            None => false,
+        };
+
+        let windows_changed = self.windows.len() != new_windows.len()
+            || self
+                .windows
+                .iter()
+                .zip(new_windows.iter())
+                .any(|(old, cur)| {
+                    old.hwnd != cur.hwnd
+                        || old.app_key != cur.app_key
+                        || old.is_minimized != cur.is_minimized
+                        || old.is_foreground != cur.is_foreground
+                        || old.title != cur.title
+                });
 
         for w in &new_windows {
             if let Some(b) = self.bounces.get_mut(&w.app_key) {
@@ -283,7 +314,7 @@ impl DockState {
             }
         }
 
-        if let Some((name, fg_hwnd, fg_pid)) = get_foreground_app_info() {
+        if let Some((name, fg_hwnd, fg_pid)) = fg_info {
             self.foreground_app_name = name;
             self.foreground_hwnd = fg_hwnd;
             self.foreground_pid = fg_pid;
@@ -295,7 +326,11 @@ impl DockState {
             .retain(|hwnd, _| new_windows.iter().any(|w| w.hwnd == *hwnd));
 
         self.windows = new_windows;
-        self.rebuild_slots();
+
+        if force_rebuild || windows_changed {
+            self.rebuild_slots();
+        }
+        windows_changed || fg_changed
     }
 
     pub fn poll_background_status(&mut self) {

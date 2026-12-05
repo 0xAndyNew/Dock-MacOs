@@ -2,18 +2,20 @@ use super::monitors::MonitorInfo;
 use super::{from_wide_slice, to_wide, RectI};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_TRANSITIONS_FORCEDISABLED,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -21,19 +23,21 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    IVirtualDesktopManager, SHQueryUserNotificationState, VirtualDesktopManager, QUNS_BUSY,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
     GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindowAsync,
-    SwitchToThisWindow, ASFW_ANY, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, OBJID_WINDOW, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    GW_OWNER, HWND_TOP, OBJID_WINDOW, SC_MINIMIZE, SC_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -321,7 +325,97 @@ pub fn is_control_panel_window(
     )
 }
 
-fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
+#[derive(Debug, Clone)]
+struct CachedUwpHostInfo {
+    pid: u32,
+    exe_path: String,
+    aumid: Option<String>,
+}
+
+/// Caches resolved UWP app metadata (`ApplicationFrameHost.exe` HWND -> real child PID / exe / AUMID)
+/// so minimizing or suspending a Store/UWP window never drops it from the Dock when Windows detaches
+/// its child `CoreWindow`.
+fn uwp_host_cache() -> &'static Mutex<HashMap<isize, CachedUwpHostInfo>> {
+    static CACHE: OnceLock<Mutex<HashMap<isize, CachedUwpHostInfo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_window_on_current_virtual_desktop(
+    vdm: Option<&IVirtualDesktopManager>,
+    hwnd: HWND,
+) -> Option<bool> {
+    let vdm = vdm?;
+    unsafe { vdm.IsWindowOnCurrentVirtualDesktop(hwnd).ok().map(|b| b.as_bool()) }
+}
+
+/// Pure Taskbar eligibility policy for cloaked state and owner relationships so edge cases
+/// (minimized UWP/Win11 windows temporarily cloaked on the current desktop, or borderless
+/// custom-chrome apps owned by an invisible helper window) are unit-tested deterministically.
+pub fn is_window_eligible_policy(
+    is_minimized: bool,
+    is_cloaked: bool,
+    on_current_virtual_desktop: Option<bool>,
+    title_empty: bool,
+    style: u32,
+    ex_style: u32,
+    has_owner: bool,
+    owner_visible: bool,
+    has_visible_root_owner: bool,
+) -> bool {
+    const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+    const WS_SYSMENU_MASK: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX_MASK: u32 = 0x0002_0000;
+
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return false;
+    }
+    if title_empty && !is_minimized {
+        return false;
+    }
+
+    // Cloaking rules:
+    // - Non-minimized cloaked windows are either UWP prelaunched background shells or live on
+    //   another Virtual Desktop -> skip.
+    // - Minimized windows (`IsIconic == true`) are never prelaunched ghost shells; some UWP/Win11
+    //   apps are briefly shell-cloaked while minimized/suspended on the CURRENT desktop -> keep
+    //   them unless VirtualDesktopManager confirms they belong to another Virtual Desktop!
+    if is_cloaked {
+        if !is_minimized {
+            return false;
+        }
+        if on_current_virtual_desktop != Some(true) {
+            return false;
+        }
+    }
+
+    // Windows Taskbar ownership rule:
+    // - If owned by a VISIBLE window (e.g. Find/Save As modal dialog), skip unless WS_EX_APPWINDOW.
+    // - If owned by an INVISIBLE stub window (Control Panel `.cpl` / `rundll32` / Delphi / MFC /
+    //   WinForms / Electron / Qt custom-chrome apps), allow it when it has standard window chrome
+    //   (`WS_CAPTION`, `WS_SYSMENU`, or `WS_MINIMIZEBOX`) and a non-empty title or is minimized.
+    if has_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        let has_app_chrome = (style & WS_CAPTION_MASK) == WS_CAPTION_MASK
+            || (style & (WS_SYSMENU_MASK | WS_MINIMIZEBOX_MASK)) != 0;
+        if owner_visible || !has_app_chrome {
+            return false;
+        }
+    }
+
+    if has_visible_root_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return false;
+    }
+
+    true
+}
+
+fn is_taskbar_eligible_window(
+    hwnd: HWND,
+    own_pid: u32,
+    vdm: Option<&IVirtualDesktopManager>,
+) -> bool {
     unsafe {
         if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return false;
@@ -329,18 +423,6 @@ fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == own_pid {
-            return false;
-        }
-        if is_window_cloaked(hwnd) {
-            return false;
-        }
-
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-            return false;
-        }
-        if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
             return false;
         }
 
@@ -360,33 +442,37 @@ fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
             return false;
         }
 
-        let title = get_window_title(hwnd);
-        if title.is_empty() && !IsIconic(hwnd).as_bool() {
-            return false;
-        }
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let is_cloaked = is_window_cloaked(hwnd);
+        let on_current_vd = if is_cloaked && is_minimized {
+            is_window_on_current_virtual_desktop(vdm, hwnd)
+        } else {
+            None
+        };
 
-        // Windows Taskbar ownership rule:
-        // - If owned by a VISIBLE window (e.g. Find/Save As modal dialog), skip unless WS_EX_APPWINDOW.
-        // - If owned by an INVISIBLE stub window (Control Panel `.cpl` / `rundll32` / Delphi / MFC / WinForms apps),
-        //   allow it on the Dock when it has a real title bar (`WS_CAPTION`) and non-empty title!
-        const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let title_empty = GetWindowTextLengthW(hwnd) <= 0;
+
         let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
-        if !owner.0.is_null() && (ex_style & WS_EX_APPWINDOW.0) == 0 {
-            if IsWindowVisible(owner).as_bool() || (style & WS_CAPTION_MASK) != WS_CAPTION_MASK {
-                return false;
-            }
-        }
+        let has_owner = !owner.0.is_null();
+        let owner_visible = has_owner && IsWindowVisible(owner).as_bool();
 
         let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
-        if root_owner != hwnd
-            && !root_owner.0.is_null()
-            && IsWindowVisible(root_owner).as_bool()
-            && (ex_style & WS_EX_APPWINDOW.0) == 0
-        {
-            return false;
-        }
+        let has_visible_root_owner =
+            root_owner != hwnd && !root_owner.0.is_null() && IsWindowVisible(root_owner).as_bool();
 
-        true
+        is_window_eligible_policy(
+            is_minimized,
+            is_cloaked,
+            on_current_vd,
+            title_empty,
+            style,
+            ex_style,
+            has_owner,
+            owner_visible,
+            has_visible_root_owner,
+        )
     }
 }
 
@@ -394,10 +480,13 @@ fn is_taskbar_eligible_window(hwnd: HWND, own_pid: u32) -> bool {
 pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
     let own_pid = unsafe { GetCurrentProcessId() };
     let fg = unsafe { GetForegroundWindow() };
+    let vdm: Option<IVirtualDesktopManager> =
+        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok() };
 
     struct EnumCtx {
         own_pid: u32,
         fg_hwnd: isize,
+        vdm: Option<IVirtualDesktopManager>,
         out: Vec<TrackedWindow>,
         pid_exe_cache: HashMap<u32, String>,
         pid_aumid_cache: HashMap<u32, Option<String>>,
@@ -405,7 +494,7 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut EnumCtx);
-        if !is_taskbar_eligible_window(hwnd, ctx.own_pid) {
+        if !is_taskbar_eligible_window(hwnd, ctx.own_pid, ctx.vdm.as_ref()) {
             return BOOL(1);
         }
 
@@ -421,9 +510,11 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
             .entry(pid)
             .or_insert_with(|| query_process_exe_path(pid).unwrap_or_default())
             .clone();
+        let mut cached_uwp_aumid: Option<String> = None;
 
-        // Unwrap UWP ApplicationFrameHost -> actual app process (or keep via window AUMID if suspended/minimized)
+        // Unwrap UWP ApplicationFrameHost -> actual app process (or keep cached metadata / AUMID when suspended/minimized)
         if exe_path.to_ascii_lowercase().ends_with("applicationframehost.exe") {
+            let hwnd_key = hwnd.0 as isize;
             if let Some(real_pid) = resolve_uwp_child_pid(hwnd, pid) {
                 pid = real_pid;
                 exe_path = ctx
@@ -431,14 +522,40 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
                     .entry(real_pid)
                     .or_insert_with(|| query_process_exe_path(real_pid).unwrap_or_default())
                     .clone();
+                let real_aumid = ctx
+                    .pid_aumid_cache
+                    .entry(real_pid)
+                    .or_insert_with(|| query_process_aumid(real_pid))
+                    .clone()
+                    .or_else(|| window_aumid.clone());
+                if !exe_path.is_empty() {
+                    if let Ok(mut cache) = uwp_host_cache().lock() {
+                        cache.insert(
+                            hwnd_key,
+                            CachedUwpHostInfo {
+                                pid: real_pid,
+                                exe_path: exe_path.clone(),
+                                aumid: real_aumid,
+                            },
+                        );
+                    }
+                }
+            } else if let Some(cached) = uwp_host_cache()
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&hwnd_key).cloned())
+            {
+                pid = cached.pid;
+                exe_path = cached.exe_path;
+                cached_uwp_aumid = cached.aumid;
             } else if let Some(ref waumid) = window_aumid {
-                if !title.is_empty() {
+                if !title.is_empty() || IsIconic(hwnd).as_bool() {
                     exe_path = format!("shell:AppsFolder\\{}", waumid);
                 } else {
                     return BOOL(1);
                 }
             } else {
-                // Suspended/empty UWP frame shell without AUMID — skip
+                // Suspended/empty UWP frame shell without cached identity or AUMID — skip
                 return BOOL(1);
             }
         }
@@ -448,7 +565,7 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
             .entry(pid)
             .or_insert_with(|| query_process_aumid(pid))
             .clone();
-        let mut aumid = window_aumid.clone().or(proc_aumid);
+        let mut aumid = window_aumid.clone().or(cached_uwp_aumid).or(proc_aumid);
 
         // Separate Windows Control Panel (hosted inside explorer.exe) into its own Control Panel icon!
         let (app_key, app_name) = if is_control_panel_window(&exe_path, &cls, aumid.as_deref(), &title) {
@@ -500,12 +617,16 @@ pub fn enumerate_app_windows() -> Vec<TrackedWindow> {
     let mut ctx = EnumCtx {
         own_pid,
         fg_hwnd: fg.0 as isize,
+        vdm,
         out: Vec::new(),
         pid_exe_cache: HashMap::new(),
         pid_aumid_cache: HashMap::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    if let Ok(mut cache) = uwp_host_cache().lock() {
+        cache.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut _)).as_bool() });
     }
     ctx.out
 }
@@ -850,28 +971,106 @@ unsafe fn resolve_focus_target_hwnd(hwnd: HWND) -> HWND {
     }
 }
 
-/// Brings a single window reliably to the foreground (restoring it cleanly if minimized),
-/// matching native Windows Taskbar activation:
+/// Brings a single window reliably to the foreground like the native Windows Taskbar:
 /// - Resolves `GetLastActivePopup` so apps with open modal dialogs activate the dialog directly.
-/// - Uses non-blocking `ShowWindowAsync(SW_RESTORE)` + `BringWindowToTop` + `SetForegroundWindow`
-///   with `SwitchToThisWindow` fallback so elevated apps (Task Manager, Admin Terminal) and
-///   background apps ALWAYS open cleanly without blocking the Dock UI thread!
+/// - Restores minimized windows synchronously (`ShowWindow(SW_RESTORE)` when responsive, falling
+///   back to `ShowWindowAsync` / `WM_SYSCOMMAND(SC_RESTORE)`) BEFORE activating so the window is
+///   never restored behind another open app.
+/// - Bypasses Windows' Foreground Lock cleanly for our `WS_EX_NOACTIVATE` Dock via temporary
+///   `AttachThreadInput` + `BringWindowToTop` + `SetWindowPos(HWND_TOP)` + `SetForegroundWindow`,
+///   with `SwitchToThisWindow` fallback for elevated/UIPI foreground apps.
 pub fn focus_window(hwnd_val: isize) {
-    let hwnd = HWND(hwnd_val as *mut _);
+    let base_hwnd = HWND(hwnd_val as *mut _);
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(base_hwnd).as_bool() {
             return;
         }
+
+        let target = resolve_focus_target_hwnd(base_hwnd);
+        let mut target_pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(target, Some(&mut target_pid));
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if IsIconic(hwnd).as_bool() {
-            if !ShowWindowAsync(hwnd, SW_RESTORE).as_bool() {
-                SwitchToThisWindow(hwnd, true);
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+
+        let target_hung = IsHungAppWindow(target).as_bool();
+        if IsIconic(base_hwnd).as_bool() {
+            if !target_hung {
+                let _ = ShowWindow(base_hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindowAsync(base_hwnd, SW_RESTORE);
+            }
+            if IsIconic(base_hwnd).as_bool() {
+                let _ = PostMessageW(
+                    base_hwnd,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                );
             }
         }
-        let target = resolve_focus_target_hwnd(hwnd);
+        if target != base_hwnd && IsIconic(target).as_bool() {
+            if !target_hung {
+                let _ = ShowWindow(target, SW_RESTORE);
+            } else {
+                let _ = ShowWindowAsync(target, SW_RESTORE);
+            }
+        }
+
         let _ = BringWindowToTop(target);
-        if !SetForegroundWindow(target).as_bool() {
+        let _ = SetForegroundWindow(target);
+
+        if GetForegroundWindow() != target {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() && IsWindow(fg).as_bool() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+
+            let fg_safe = !fg.0.is_null() && fg_tid != 0 && !IsHungAppWindow(fg).as_bool();
+            let attached_fg =
+                fg_safe && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached_target = !target_hung
+                && target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+            let _ = BringWindowToTop(target);
+            let _ = SetWindowPos(
+                target,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(target);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+
+        if GetForegroundWindow() != target {
             SwitchToThisWindow(target, true);
+            let _ = SetWindowPos(
+                target,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(target);
         }
     }
 }
@@ -976,6 +1175,11 @@ pub fn force_quit_pids(pids: &[u32]) {
 pub const WM_MACDOCK_WINEVENT: u32 = 0x8000 + 101; // WM_APP + 101
 
 static TARGET_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_GENERIC_WINEVENT: AtomicBool = AtomicBool::new(false);
+
+pub fn clear_pending_winevent_coalesce() {
+    PENDING_GENERIC_WINEVENT.store(false, Ordering::Release);
+}
 
 pub struct WinEventWatcher {
     hooks: Vec<HWINEVENTHOOK>,
@@ -984,12 +1188,14 @@ pub struct WinEventWatcher {
 impl WinEventWatcher {
     pub fn start(notify_hwnd: HWND) -> Self {
         TARGET_NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::SeqCst);
+        PENDING_GENERIC_WINEVENT.store(false, Ordering::SeqCst);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
 
         let mut hooks = Vec::new();
@@ -1008,6 +1214,7 @@ impl WinEventWatcher {
 impl Drop for WinEventWatcher {
     fn drop(&mut self) {
         TARGET_NOTIFY_HWND.store(0, Ordering::SeqCst);
+        PENDING_GENERIC_WINEVENT.store(false, Ordering::SeqCst);
         unsafe {
             for h in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(h);
@@ -1029,12 +1236,24 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let target = TARGET_NOTIFY_HWND.load(Ordering::Relaxed);
-    if target != 0 {
-        let _ = PostMessageW(
-            HWND(target as *mut _),
-            WM_MACDOCK_WINEVENT,
-            WPARAM(event as usize),
-            LPARAM(hwnd.0 as isize),
-        );
+    if target == 0 {
+        return;
     }
+    // Always deliver EVENT_SYSTEM_MINIMIZESTART immediately with exact HWND (needed by Genie).
+    // Coalesce high-frequency events (especially EVENT_OBJECT_LOCATIONCHANGE) so the Windows
+    // message queue can never saturate and drop lifecycle events!
+    if event != EVENT_SYSTEM_MINIMIZESTART {
+        if event == EVENT_OBJECT_LOCATIONCHANGE
+            && PENDING_GENERIC_WINEVENT.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        PENDING_GENERIC_WINEVENT.store(true, Ordering::Release);
+    }
+    let _ = PostMessageW(
+        HWND(target as *mut _),
+        WM_MACDOCK_WINEVENT,
+        WPARAM(event as usize),
+        LPARAM(hwnd.0 as isize),
+    );
 }

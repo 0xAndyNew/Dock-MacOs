@@ -300,6 +300,8 @@ pub struct WindowZoomAnimator {
     active: Option<ActiveFlight>,
     /// Saved half-resolution snapshots per minimized HWND for silky restore flights!
     snapshots: HashMap<isize, GenieSnapshot>,
+    /// Set whenever a restore flight hands off to `focus_window` so the Dock immediately syncs state.
+    just_restored: bool,
 }
 
 impl WindowZoomAnimator {
@@ -315,7 +317,12 @@ impl WindowZoomAnimator {
             graphics,
             active: None,
             snapshots: HashMap::new(),
+            just_restored: false,
         })
+    }
+
+    pub fn take_just_restored(&mut self) -> bool {
+        std::mem::replace(&mut self.just_restored, false)
     }
 
     pub fn is_animating(&self) -> bool {
@@ -603,6 +610,7 @@ impl WindowZoomAnimator {
             if flight.restore_pending {
                 flight.restore_pending = false;
                 focus_window(flight.hwnd);
+                self.just_restored = true;
             }
             return false;
         }
@@ -669,6 +677,7 @@ impl WindowZoomAnimator {
                     if flight.restore_pending {
                         flight.restore_pending = false;
                         focus_window(flight.hwnd);
+                        self.just_restored = true;
                     }
                     flight.phase = Phase::Settling {
                         until: now + SETTLE,
@@ -698,6 +707,7 @@ impl WindowZoomAnimator {
             if flight.restore_pending {
                 flight.restore_pending = false;
                 focus_window(flight.hwnd);
+                self.just_restored = true;
             }
             false
         }
@@ -719,6 +729,7 @@ impl WindowZoomAnimator {
             if flight.restore_pending {
                 flight.restore_pending = false;
                 focus_window(flight.hwnd);
+                self.just_restored = true;
             }
         }
     }

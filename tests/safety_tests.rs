@@ -329,3 +329,103 @@ fn user_profile_relocation_and_run_as_admin_eligibility() {
     let _elevated = macdock::platform::is_process_elevated();
     let _transparent = macdock::platform::is_windows_transparency_enabled();
 }
+
+#[test]
+fn taskbar_window_eligibility_keeps_minimized_current_desktop_uwp_and_custom_chrome_apps() {
+    use macdock::platform::window_tracker::is_window_eligible_policy;
+
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+
+    // 1. Non-minimized cloaked UWP prelaunch / other-virtual-desktop window MUST stay hidden
+    assert!(!is_window_eligible_policy(
+        false,
+        true,
+        Some(true),
+        false,
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        false,
+        false,
+        false,
+    ));
+
+    // 2. Minimized UWP/Win11 window temporarily cloaked on the CURRENT virtual desktop MUST stay on Dock
+    assert!(is_window_eligible_policy(
+        true,
+        true,
+        Some(true),
+        false,
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        false,
+        false,
+        false,
+    ));
+
+    // 3. Minimized window cloaked on a DIFFERENT virtual desktop MUST remain excluded
+    assert!(!is_window_eligible_policy(
+        true,
+        true,
+        Some(false),
+        false,
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        false,
+        false,
+        false,
+    ));
+
+    // 4. Borderless/custom-chrome app (no WS_CAPTION, has WS_MINIMIZEBOX/WS_SYSMENU) with invisible owner MUST show
+    assert!(is_window_eligible_policy(
+        false,
+        false,
+        None,
+        false,
+        WS_SYSMENU | WS_MINIMIZEBOX,
+        0,
+        true,
+        false,
+        false,
+    ));
+
+    // 5. Modal dialog owned by a visible parent window (without WS_EX_APPWINDOW) MUST remain excluded
+    assert!(!is_window_eligible_policy(
+        false,
+        false,
+        None,
+        false,
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        true,
+        true,
+        true,
+    ));
+
+    // 6. Tool windows MUST always be excluded; WS_EX_APPWINDOW overrides visible owner
+    assert!(!is_window_eligible_policy(
+        false,
+        false,
+        None,
+        false,
+        WS_CAPTION,
+        WS_EX_TOOLWINDOW,
+        false,
+        false,
+        false,
+    ));
+    assert!(is_window_eligible_policy(
+        false,
+        false,
+        None,
+        false,
+        WS_CAPTION,
+        WS_EX_APPWINDOW,
+        true,
+        true,
+        true,
+    ));
+}
