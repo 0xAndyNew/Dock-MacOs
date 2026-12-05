@@ -429,3 +429,49 @@ fn taskbar_window_eligibility_keeps_minimized_current_desktop_uwp_and_custom_chr
         true,
     ));
 }
+
+#[test]
+fn tray_restore_scorer_rejects_blank_hidden_owner_windows_for_evkey_and_unikey() {
+    use macdock::platform::tray_bridge::score_tray_restore_window_with_children;
+    use macdock::platform::RectI;
+
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+
+    // Blank hidden CW_USEDEFAULT owner/message window (0 child controls, large rect) MUST be rejected!
+    assert!(score_tray_restore_window_with_children(
+        "EVKey",
+        "EVKeyClass",
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        false,
+        false,
+        RectI::new(0, 0, 1440, 810),
+        0,
+    )
+    .is_none());
+    assert!(score_tray_restore_window_with_children(
+        "UniKey 4.6 RC2",
+        "UniKeyHost",
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        false,
+        false,
+        RectI::new(0, 0, 1366, 768),
+        0,
+    )
+    .is_none());
+
+    // Genuine `#32770` Control Panel dialog with real child controls MUST be accepted!
+    let evkey_dialog = score_tray_restore_window_with_children(
+        "EVKey 5.0.1",
+        "#32770",
+        WS_CAPTION | WS_SYSMENU,
+        0,
+        true,
+        false,
+        RectI::new(300, 200, 740, 520),
+        8,
+    );
+    assert!(evkey_dialog.is_some());
+}

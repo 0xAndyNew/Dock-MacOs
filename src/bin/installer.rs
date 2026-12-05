@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE,
 };
 
-const APP_VERSION: &str = "0.10.21";
+const APP_VERSION: &str = "0.10.22";
 const EMBEDDED_MACDOCK_EXE: &[u8] = include_bytes!("../../target/release/macdock.exe");
 
 fn main() {

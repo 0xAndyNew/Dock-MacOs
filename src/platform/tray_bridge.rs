@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{s, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
@@ -21,12 +24,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_B, VK_CONTROL, VK_F5, VK_LWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindow,
+    ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const TRAY_HOST_CLASSES: [&str; 3] = [
@@ -778,9 +780,29 @@ pub fn invoke_tray_icon(target_name: &str) -> bool {
     false
 }
 
+/// Counts child controls inside `hwnd` up to `cap` so blank hidden Win32 owner/message-sink
+/// windows (0 child controls, such as EVKey/UniKey's CW_USEDEFAULT hidden host window) can
+/// never be mistaken for a real Control Panel dialog or application window.
+fn count_child_windows_capped(hwnd: HWND, cap: usize) -> usize {
+    struct Ctx {
+        count: usize,
+        cap: usize,
+    }
+    unsafe extern "system" fn child_proc(_child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        ctx.count += 1;
+        BOOL(if ctx.count >= ctx.cap { 0 } else { 1 })
+    }
+    let mut ctx = Ctx { count: 0, cap };
+    unsafe {
+        let _ = EnumChildWindows(hwnd, Some(child_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.count
+}
+
 /// Pure scorer determining whether a top-level Win32 window is a genuine restorable main app window
 /// (including windows hidden to the System Tray via `SW_HIDE` + `SW_MINIMIZE`), while rejecting
-/// invisible IME, GDI+, COM, NotifyIcon sink, and 0x0 helper windows.
+/// invisible IME, GDI+, COM, NotifyIcon sink, 0x0 helper windows, and blank hidden owner windows.
 pub fn score_tray_restore_window(
     title: &str,
     class_name: &str,
@@ -789,6 +811,32 @@ pub fn score_tray_restore_window(
     has_owner: bool,
     is_visible: bool,
     normal_rect: RectI,
+) -> Option<i32> {
+    score_tray_restore_window_with_children(
+        title,
+        class_name,
+        style,
+        ex_style,
+        has_owner,
+        is_visible,
+        normal_rect,
+        4,
+    )
+}
+
+/// Full scorer including `child_count`: strictly rejects any invisible (`!is_visible`) Win32 window
+/// with zero child controls (prevents EVKey/UniKey hidden CW_USEDEFAULT owner windows from ever
+/// being unhidden as a giant blank white screen!).
+#[allow(clippy::too_many_arguments)]
+pub fn score_tray_restore_window_with_children(
+    title: &str,
+    class_name: &str,
+    style: u32,
+    ex_style: u32,
+    has_owner: bool,
+    is_visible: bool,
+    normal_rect: RectI,
+    child_count: usize,
 ) -> Option<i32> {
     const WS_CHILD_MASK: u32 = 0x4000_0000;
     const WS_CAPTION_MASK: u32 = 0x00C0_0000;
@@ -847,6 +895,18 @@ pub fn score_tray_restore_window(
         return None;
     }
 
+    // NEVER unhide an invisible Win32 top-level window that has zero child controls:
+    // classic tray apps (UniKey, EVKey, MFC/Delphi/WinForms utilities) keep a hidden
+    // blank owner/message window with CW_USEDEFAULT dimensions (often screen-sized & blank white).
+    if !is_visible && child_count == 0 {
+        return None;
+    }
+
+    // Reject huge hidden shell/host windows that have almost no UI controls (< 3 children)
+    if !is_visible && child_count < 3 && normal_rect.width() >= 1100 && normal_rect.height() >= 650 {
+        return None;
+    }
+
     let mut score = 0i32;
     if is_visible {
         score += 120;
@@ -861,7 +921,10 @@ pub fn score_tray_restore_window(
     if normal_rect.width() >= 240 && normal_rect.height() >= 160 {
         score += 30;
     }
-    // Owned dialog windows (e.g. UniKey's `#32770` Control Panel owned by a hidden tray owner window!)
+    if child_count >= 3 {
+        score += 20;
+    }
+    // Owned dialog windows (e.g. UniKey/EVKey's `#32770` Control Panel owned by a hidden tray owner window!)
     // remain restorable if no unowned main window exists, while unowned main windows still outscore them!
     if has_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
         score -= 40;
@@ -875,6 +938,90 @@ pub fn score_tray_restore_window(
     } else {
         None
     }
+}
+
+/// Finds a genuine Win32 Control Panel dialog (`#32770` with at least 3 child controls)
+/// belonging to `pids` — used by UniKey and EVKey so their blank hidden owner/message
+/// window is NEVER shown instead of their real settings dialog!
+fn find_control_panel_dialog_for_pids(pids: &[u32]) -> Option<isize> {
+    if pids.is_empty() {
+        return None;
+    }
+    struct Ctx {
+        pid_set: HashSet<u32>,
+        best_hwnd: isize,
+        best_score: i32,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if !ctx.pid_set.contains(&pid) || !IsWindow(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let mut cbuf = [0u16; 256];
+        let cwritten = GetClassNameW(hwnd, &mut cbuf);
+        let class_name = from_wide_slice(&cbuf[..cwritten as usize]);
+        if class_name != "#32770" {
+            return BOOL(1);
+        }
+
+        let child_count = count_child_windows_capped(hwnd, 8);
+        if child_count < 3 {
+            return BOOL(1);
+        }
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let mut tbuf = vec![0u16; (title_len + 1) as usize];
+        let twritten = GetWindowTextW(hwnd, &mut tbuf);
+        let title = String::from_utf16_lossy(&tbuf[..twritten as usize]);
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_owner = !GetWindow(hwnd, GW_OWNER).unwrap_or_default().0.is_null();
+        let is_visible = IsWindowVisible(hwnd).as_bool();
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let normal_rect = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            RectI::from(wp.rcNormalPosition)
+        } else {
+            RectI::default()
+        };
+
+        if let Some(score) = score_tray_restore_window_with_children(
+            &title,
+            &class_name,
+            style,
+            ex_style,
+            has_owner,
+            is_visible,
+            normal_rect,
+            child_count,
+        ) {
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best_hwnd = hwnd.0 as isize;
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pid_set: pids.iter().copied().collect(),
+        best_hwnd: 0,
+        best_score: i32::MIN,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    (ctx.best_hwnd != 0).then_some(ctx.best_hwnd)
 }
 
 /// Finds the highest-scoring real application top-level window across all PIDs of a tray app
@@ -923,7 +1070,8 @@ pub fn find_best_app_window_for_pids(pids: &[u32]) -> Option<isize> {
             RectI::default()
         };
 
-        if let Some(score) = score_tray_restore_window(
+        let child_count = count_child_windows_capped(hwnd, 8);
+        if let Some(score) = score_tray_restore_window_with_children(
             &title,
             &class_name,
             style,
@@ -931,6 +1079,7 @@ pub fn find_best_app_window_for_pids(pids: &[u32]) -> Option<isize> {
             has_owner,
             is_visible,
             normal_rect,
+            child_count,
         ) {
             if score > ctx.best_score {
                 ctx.best_score = score;
@@ -964,23 +1113,33 @@ fn restore_app_hwnd_reliably(hwnd_val: isize) -> bool {
         if !IsWindow(hwnd).as_bool() {
             return false;
         }
+        const WS_MAXIMIZEBOX_MASK: u32 = 0x0001_0000;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let can_maximize = (style & WS_MAXIMIZEBOX_MASK) != 0;
+
         let mut wp = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        let was_maximized = GetWindowPlacement(hwnd, &mut wp).is_ok()
+        let was_maximized = can_maximize
+            && GetWindowPlacement(hwnd, &mut wp).is_ok()
             && wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
 
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         if was_maximized {
             let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        } else if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+        } else if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
-        if !SetForegroundWindow(hwnd).as_bool() {
-            SwitchToThisWindow(hwnd, true);
-        }
+        let _ = RedrawWindow(
+            hwnd,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_FRAME,
+        );
         focus_window(hwnd_val);
         IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
     }
@@ -1034,7 +1193,8 @@ fn find_visible_app_window_for_pids(pids: &[u32]) -> Option<isize> {
             RectI::default()
         };
 
-        if let Some(score) = score_tray_restore_window(
+        let child_count = count_child_windows_capped(hwnd, 8);
+        if let Some(score) = score_tray_restore_window_with_children(
             &title,
             &class_name,
             style,
@@ -1042,6 +1202,7 @@ fn find_visible_app_window_for_pids(pids: &[u32]) -> Option<isize> {
             has_owner,
             true,
             normal_rect,
+            child_count,
         ) {
             if score > ctx.best_score {
                 ctx.best_score = score;
@@ -1099,11 +1260,14 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
         return true;
     }
 
-    // 3. UniKey special handling: restore its existing `#32770` Control Panel dialog or trigger
-    //    UniKey's official built-in hotkey `Ctrl + Shift + F5` BEFORE clicking its tray icon
-    //    (since a single left-click on UniKey's tray icon only toggles E/V mode).
+    // 3. UniKey & EVKey special handling:
+    //    - Both keep a hidden blank CW_USEDEFAULT owner/message window (0 child controls) that
+    //      turns into a giant blank white screen if unhidden via ShowWindow!
+    //    - A single left-click on their tray icon only toggles E/V mode instead of opening settings.
+    //    - Therefore ONLY restore a verified `#32770` Control Panel dialog with real child controls,
+    //      falling back to UniKey's official `Ctrl + Shift + F5` hotkey or native tray overflow for EVKey!
     if exe_stem.starts_with("unikey") && !pids.is_empty() {
-        if let Some(hwnd_val) = find_best_app_window_for_pids(&pids) {
+        if let Some(hwnd_val) = find_control_panel_dialog_for_pids(&pids) {
             if restore_app_hwnd_reliably(hwnd_val) {
                 return true;
             }
@@ -1112,6 +1276,16 @@ pub fn activate_tray_item(item: &TrayAppItem) -> bool {
             std::thread::sleep(std::time::Duration::from_millis(45));
             send_key_chord(&[VK_CONTROL, VK_SHIFT, VK_F5]);
         });
+        return true;
+    }
+
+    if exe_stem.starts_with("evkey") && !pids.is_empty() {
+        if let Some(hwnd_val) = find_control_panel_dialog_for_pids(&pids) {
+            if restore_app_hwnd_reliably(hwnd_val) {
+                return true;
+            }
+        }
+        open_native_tray_overflow();
         return true;
     }
 
