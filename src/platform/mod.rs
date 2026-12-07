@@ -342,14 +342,15 @@ unsafe fn try_explorer_shell_execute(
         .is_ok()
 }
 
-/// Native Win32 fallback when Desktop Explorer COM shell is temporarily unavailable (e.g. Explorer restart):
-/// uses `ShellExecuteExW` with `lpVerb = NULL` (Windows default verb) and `SEE_MASK_FLAG_LOG_USAGE`.
+/// Native Win32 launcher using `ShellExecuteExW` with `lpVerb = NULL` (Windows default verb)
+/// and `SEE_MASK_FLAG_LOG_USAGE`. Returns `true` on success; when `verb` is `None` and Windows
+/// reports `ERROR_ELEVATION_REQUIRED` (740), automatically retries with `"runas"` UAC elevation.
 unsafe fn shell_execute_ex_fallback(
     file: &str,
     args: Option<&str>,
     work_dir: Option<&str>,
     verb: Option<&str>,
-) {
+) -> bool {
     let w_file = to_wide(file);
     let w_args = args.map(to_wide);
     let w_dir = work_dir.map(to_wide);
@@ -371,29 +372,85 @@ unsafe fn shell_execute_ex_fallback(
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    let _ = ShellExecuteExW(&mut sei);
+    if ShellExecuteExW(&mut sei).is_ok() {
+        return true;
+    }
+    if verb.is_none() {
+        let err = windows::Win32::Foundation::GetLastError().0;
+        // ERROR_ELEVATION_REQUIRED (740): app/game manifest or compatibility requires Admin UAC
+        if err == 740 {
+            let runas = to_wide("runas");
+            sei.lpVerb = PCWSTR(runas.as_ptr());
+            return ShellExecuteExW(&mut sei).is_ok();
+        }
+    }
+    false
 }
 
 fn shell_open_impl(target: &str, args: Option<&str>) {
-    let (actual_file, actual_args, work_dir) =
-        if target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
-            ("explorer.exe".to_string(), Some(target.to_string()), None)
-        } else {
-            (
-                target.to_string(),
-                args.map(str::to_string),
-                infer_launch_working_dir(target),
-            )
-        };
+    let lower = target.to_ascii_lowercase();
+    let (actual_file, actual_args, work_dir) = if lower.starts_with("shell:appsfolder\\") {
+        ("explorer.exe".to_string(), Some(target.to_string()), None)
+    } else {
+        (
+            target.to_string(),
+            args.map(str::to_string),
+            infer_launch_working_dir(target),
+        )
+    };
 
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        // When MacDock runs as a standard (non-elevated) user, call native ShellExecuteExW directly!
+        // It runs at medium integrity, preserves `.lnk` arguments / Start-in / ShowCmd / UAC flags
+        // (crucial for Riot Games / League of Legends / game launchers), and reports real errors.
+        if !is_process_elevated() {
+            if !shell_execute_ex_fallback(
+                &actual_file,
+                actual_args.as_deref(),
+                work_dir.as_deref(),
+                None,
+            ) {
+                let _ = try_explorer_shell_execute(
+                    &actual_file,
+                    actual_args.as_deref(),
+                    work_dir.as_deref(),
+                );
+            }
+            return;
+        }
+
+        // When MacDock runs elevated (Admin), de-elevate normal apps through Explorer's shell —
+        // EXCEPT shortcuts explicitly marked "Run as administrator", which launch cleanly via ShellExecuteExW.
+        // For `.lnk` shortcuts with custom arguments (e.g. League of Legends.lnk), pass the resolved
+        // target/args/working-dir to Explorer so IShellDispatch2 never drops embedded `.lnk` arguments!
+        if lower.ends_with(".lnk") && actual_args.is_none() {
+            if shortcut_is_runas(&actual_file) {
+                let _ = shell_execute_ex_fallback(&actual_file, None, None, None);
+                return;
+            }
+            if let Some((lnk_target, lnk_args)) = resolve_shortcut_target(&actual_file) {
+                if std::path::Path::new(&lnk_target).exists() {
+                    let lnk_wd = resolve_shortcut_working_dir(&actual_file)
+                        .or_else(|| infer_launch_working_dir(&lnk_target));
+                    if try_explorer_shell_execute(
+                        &lnk_target,
+                        lnk_args.as_deref(),
+                        lnk_wd.as_deref(),
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
+
         if !try_explorer_shell_execute(
             &actual_file,
             actual_args.as_deref(),
             work_dir.as_deref(),
         ) {
-            shell_execute_ex_fallback(
+            let _ = shell_execute_ex_fallback(
                 &actual_file,
                 actual_args.as_deref(),
                 work_dir.as_deref(),
@@ -420,18 +477,24 @@ pub fn can_launch_as_admin(path: &str) -> bool {
 /// Launches an application or shortcut elevated with Windows Administrator privileges (`"runas"` verb),
 /// matching Windows right-click -> "Run as administrator" on a detached STA background thread.
 pub fn launch_app_as_admin(path: &str, args: Option<&str>) {
-    let lower = path.to_ascii_lowercase();
-    let is_uri =
-        lower.starts_with("ms-settings:") || lower.starts_with("shell:") || lower.contains("://");
-    let resolved_path = if !is_uri && !std::path::Path::new(path).exists() {
-        resolve_moved_versioned_exe(path)
-            .or_else(|| heal_missing_pinned_path("", path))
-            .unwrap_or_else(|| path.to_string())
-    } else {
-        path.to_string()
-    };
+    let (resolved_path, args_owned) =
+        if let Some((riot_target, riot_args)) = resolve_riot_client_launch(path, args) {
+            (riot_target, riot_args)
+        } else {
+            let lower = path.to_ascii_lowercase();
+            let is_uri = lower.starts_with("ms-settings:")
+                || lower.starts_with("shell:")
+                || lower.contains("://");
+            let rp = if !is_uri && !std::path::Path::new(path).exists() {
+                resolve_moved_versioned_exe(path)
+                    .or_else(|| heal_missing_pinned_path("", path))
+                    .unwrap_or_else(|| path.to_string())
+            } else {
+                path.to_string()
+            };
+            (rp, args.map(str::to_string))
+        };
 
-    let args_owned = args.map(str::to_string);
     let work_dir = infer_launch_working_dir(&resolved_path);
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -813,13 +876,115 @@ pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String
     None
 }
 
+/// Infers the Riot Client product ID when a pinned executable is a bare Riot game/UI binary
+/// (`LeagueClientUx.exe`, `LeagueClient.exe`, `League of Legends.exe`, `VALORANT.exe`, etc.)
+/// that exits silently unless launched via `RiotClientServices.exe --launch-product=<id>`.
+pub fn infer_riot_launch_product(path: &str) -> Option<(&'static str, &'static str)> {
+    infer_riot_launch_product_with_name("", path)
+}
+
+/// Infers the Riot Client product ID from either a bare Riot game binary (`LeagueClientUx.exe`,
+/// `LeagueClient.exe`, `VALORANT.exe`) or a bare `RiotClientServices.exe` / `RiotClientUx.exe`
+/// paired with a game display name (e.g. `"League of Legends"` / `"Liên Minh"`).
+pub fn infer_riot_launch_product_with_name(
+    name: &str,
+    path: &str,
+) -> Option<(&'static str, &'static str)> {
+    let trimmed = path.trim().trim_matches('"');
+    let fname = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    match fname.as_str() {
+        "leagueclientux.exe" | "leagueclient.exe" | "league of legends.exe" => {
+            Some(("league_of_legends", "League of Legends"))
+        }
+        "valorant.exe" | "valorant-win64-shipping.exe" => Some(("valorant", "VALORANT")),
+        "riotclientservices.exe" | "riotclientux.exe" => {
+            let nl = name.trim().to_ascii_lowercase();
+            if nl.contains("league") || nl.contains("liên minh") || nl.contains("lien minh") || nl == "lol" {
+                Some(("league_of_legends", "League of Legends"))
+            } else if nl.contains("valorant") {
+                Some(("valorant", "VALORANT"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Locates `RiotClientServices.exe` relative to an installed Riot game path or standard Riot Games drives.
+fn find_riot_client_services_exe(hint_path: &str) -> Option<String> {
+    let mut dir = std::path::Path::new(hint_path).parent();
+    for _ in 0..4 {
+        let Some(d) = dir else { break };
+        let cand1 = d.join("RiotClientServices.exe");
+        if cand1.exists() {
+            return Some(cand1.to_string_lossy().into_owned());
+        }
+        let cand2 = d.join("Riot Client").join("RiotClientServices.exe");
+        if cand2.exists() {
+            return Some(cand2.to_string_lossy().into_owned());
+        }
+        dir = d.parent();
+    }
+    for drive in ['C', 'D', 'E', 'F', 'G'] {
+        let cand = std::path::PathBuf::from(format!(
+            "{}:\\Riot Games\\Riot Client\\RiotClientServices.exe",
+            drive
+        ));
+        if cand.exists() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Resolves a bare Riot game binary (e.g. pinned `LeagueClientUx.exe` / `LeagueClient.exe` without args)
+/// to its official Start Menu `.lnk` or `RiotClientServices.exe --launch-product=... --launch-patchline=live`.
+pub fn resolve_riot_client_launch(
+    path: &str,
+    args: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    resolve_riot_client_launch_with_name("", path, args)
+}
+
+pub fn resolve_riot_client_launch_with_name(
+    name: &str,
+    path: &str,
+    args: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    if args.map(|a| !a.trim().is_empty()).unwrap_or(false) {
+        return None;
+    }
+    let (product, shortcut_name) = infer_riot_launch_product_with_name(name, path)?;
+    if let Some(start_lnk) = find_start_menu_shortcut_for_app(shortcut_name, path) {
+        return Some((start_lnk, None));
+    }
+    let rcs = find_riot_client_services_exe(path)?;
+    Some((
+        rcs,
+        Some(format!(
+            "--launch-product={} --launch-patchline=live",
+            product
+        )),
+    ))
+}
+
 /// Launches a classic Win32 or packaged WindowsApps/UWP application identically to Windows Explorer.
 /// - When `aumid` is known and `path` points inside ACL-protected `Program Files\WindowsApps`
 ///   (or no longer exists after a Microsoft Store auto-update), launches via `shell:AppsFolder\<AUMID>`.
+/// - Automatically redirects bare Riot game binaries (`LeagueClientUx.exe` / `LeagueClient.exe`)
+///   through `RiotClientServices.exe --launch-product=...` or Start Menu `.lnk` so League of Legends opens cleanly!
 /// - If a pinned `.exe` or `.lnk` disappeared while MacDock was running (e.g. Electron/Squirrel
 ///   auto-update or cleaned Desktop shortcut), automatically heals via versioned exe / Start Menu `.lnk`
 ///   before delegating to Windows Explorer's shell launcher.
 pub fn launch_app(path: &str, args: Option<&str>, aumid: Option<&str>) {
+    if let Some((riot_target, riot_args)) = resolve_riot_client_launch(path, args) {
+        shell_open(&riot_target, riot_args.as_deref());
+        return;
+    }
     let lower = path.to_ascii_lowercase();
     let is_protected_windowsapps = lower.contains("\\program files\\windowsapps\\");
     let is_apps_folder = lower.starts_with("shell:appsfolder\\");
@@ -1019,6 +1184,54 @@ pub fn resolve_shortcut_target(path: &str) -> Option<(String, Option<String>)> {
         };
         Some((target, args))
     }
+}
+
+/// Reads the `"Start in"` working directory of a `.lnk` shortcut, if set and existing on disk.
+pub fn resolve_shortcut_working_dir(lnk_path: &str) -> Option<String> {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    unsafe {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide_lnk = to_wide(lnk_path);
+        persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
+        let mut wd_buf = [0u16; 1024];
+        link.GetWorkingDirectory(&mut wd_buf).ok()?;
+        let wd = from_wide_slice(&wd_buf).trim().to_string();
+        if !wd.is_empty() && std::path::Path::new(&wd).is_dir() {
+            Some(wd)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `true` when a `.lnk` shortcut has `"Run as administrator"` (`SLDF_RUNAS_USER`) enabled.
+pub fn shortcut_is_runas(lnk_path: &str) -> bool {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return false;
+    }
+    unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(persist) = link.cast::<IPersistFile>() else {
+            return false;
+        };
+        let wide_lnk = to_wide(lnk_path);
+        if persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).is_err() {
+            return false;
+        }
+        if let Ok(data_list) = link.cast::<IShellLinkDataList>() {
+            if let Ok(flags) = data_list.GetFlags() {
+                return (flags & (SLDF_RUNAS_USER.0 as u32)) != 0;
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` when a `.lnk` shortcut specifies a `WorkingDirectory` ("Start in") that differs

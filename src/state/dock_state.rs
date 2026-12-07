@@ -13,7 +13,8 @@ use crate::platform::window_tracker::{
     TrackedWindow,
 };
 use crate::platform::{
-    extract_process_start_exe, is_windows_dark_mode, resolve_shortcut_target, RectI,
+    extract_process_start_exe, infer_riot_launch_product_with_name, is_windows_dark_mode,
+    resolve_riot_client_launch_with_name, resolve_shortcut_target, RectI,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -798,10 +799,38 @@ pub fn pinned_app_candidate_stems(
         if let Some(ps_exe) = extract_process_start_exe(lnk_args) {
             push_unique(ps_exe);
         }
+        let la = lnk_args.to_ascii_lowercase();
+        if la.contains("launch-product=league_of_legends") {
+            push_unique("leagueclientux.exe".into());
+            push_unique("leagueclient.exe".into());
+            push_unique("league of legends.exe".into());
+        } else if la.contains("launch-product=valorant") {
+            push_unique("valorant-win64-shipping.exe".into());
+            push_unique("valorant.exe".into());
+        }
     }
     if let Some(ref cfg_args) = pinned.args {
         if let Some(ps_exe) = extract_process_start_exe(cfg_args) {
             push_unique(ps_exe);
+        }
+        let ca = cfg_args.to_ascii_lowercase();
+        if ca.contains("launch-product=league_of_legends") {
+            push_unique("leagueclientux.exe".into());
+            push_unique("leagueclient.exe".into());
+            push_unique("league of legends.exe".into());
+        } else if ca.contains("launch-product=valorant") {
+            push_unique("valorant-win64-shipping.exe".into());
+            push_unique("valorant.exe".into());
+        }
+    }
+    if let Some((product, _)) = infer_riot_launch_product_with_name(&pinned.name, &pinned.path) {
+        if product == "league_of_legends" {
+            push_unique("leagueclientux.exe".into());
+            push_unique("leagueclient.exe".into());
+            push_unique("league of legends.exe".into());
+        } else if product == "valorant" {
+            push_unique("valorant-win64-shipping.exe".into());
+            push_unique("valorant.exe".into());
         }
     }
     if let Some((ref target_exe, _)) = resolved_lnk {
@@ -857,6 +886,19 @@ pub fn build_pinned_app_from_running(
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+
+    if let Some((_, riot_name)) = infer_riot_launch_product_with_name(name, trimmed_path) {
+        if let Some((riot_target, riot_args)) =
+            resolve_riot_client_launch_with_name(name, trimmed_path, None)
+        {
+            return PinnedApp {
+                name: riot_name.into(),
+                path: riot_target,
+                args: riot_args,
+                aumid: None,
+            };
+        }
+    }
 
     if fname == "systemsettings.exe" || trimmed_path.eq_ignore_ascii_case("ms-settings:") {
         return PinnedApp {

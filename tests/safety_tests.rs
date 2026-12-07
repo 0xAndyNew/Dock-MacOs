@@ -911,3 +911,51 @@ fn focus_window_selector_prioritizes_real_visible_then_minimized_over_tiny_helpe
     assert_eq!(select_best_window_to_focus(&candidates3), Some(0x400));
     assert_eq!(select_best_window_to_focus(&[]), None);
 }
+
+#[test]
+fn riot_league_of_legends_launch_detection_and_window_matching() {
+    use macdock::config::PinnedApp;
+    use macdock::platform::infer_riot_launch_product_with_name;
+    use macdock::state::dock_state::pinned_app_candidate_stems;
+
+    assert_eq!(
+        infer_riot_launch_product_with_name("", r"C:\Riot Games\League of Legends\LeagueClientUx.exe"),
+        Some(("league_of_legends", "League of Legends"))
+    );
+    assert_eq!(
+        infer_riot_launch_product_with_name("", r"D:\Riot Games\League of Legends\LeagueClient.exe"),
+        Some(("league_of_legends", "League of Legends"))
+    );
+    assert_eq!(
+        infer_riot_launch_product_with_name(
+            "League of Legends",
+            r"C:\Riot Games\Riot Client\RiotClientServices.exe"
+        ),
+        Some(("league_of_legends", "League of Legends"))
+    );
+    assert_eq!(
+        infer_riot_launch_product_with_name(
+            "Liên Minh Huyền Thoại",
+            r"C:\Riot Games\Riot Client\RiotClientServices.exe"
+        ),
+        Some(("league_of_legends", "League of Legends"))
+    );
+    assert_eq!(
+        infer_riot_launch_product_with_name("Riot Client", r"C:\Riot Games\Riot Client\RiotClientServices.exe"),
+        None
+    );
+
+    let pinned_lnk = PinnedApp {
+        name: "League of Legends".into(),
+        path: r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Riot Games\League of Legends.lnk".into(),
+        args: None,
+        aumid: None,
+    };
+    let resolved = (
+        r"C:\Riot Games\Riot Client\RiotClientServices.exe".to_string(),
+        Some("--launch-product=league_of_legends --launch-patchline=live".to_string()),
+    );
+    let stems = pinned_app_candidate_stems(&pinned_lnk, Some(&resolved));
+    assert!(stems.contains(&"leagueclientux.exe".to_string()));
+    assert!(stems.contains(&"leagueclient.exe".to_string()));
+}

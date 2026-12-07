@@ -1,5 +1,7 @@
 use super::DockConfig;
-use crate::platform::{heal_missing_pinned_folder, heal_missing_pinned_path};
+use crate::platform::{
+    heal_missing_pinned_folder, heal_missing_pinned_path, resolve_riot_client_launch_with_name,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -60,6 +62,23 @@ pub fn load_config_from(path: &Path) -> DockConfig {
                         );
                         app.path = repaired;
                         healed = true;
+                    }
+                    if let Some((riot_target, riot_args)) = resolve_riot_client_launch_with_name(
+                        &app.name,
+                        &app.path,
+                        app.args.as_deref(),
+                    ) {
+                        if !riot_target.eq_ignore_ascii_case(&app.path) || app.args != riot_args {
+                            tracing::info!(
+                                "Auto-healed Riot pinned app '{}' -> '{}' (args={:?})",
+                                app.name,
+                                riot_target,
+                                riot_args
+                            );
+                            app.path = riot_target;
+                            app.args = riot_args;
+                            healed = true;
+                        }
                     }
                 }
                 for folder in &mut cfg.pinned_folders {

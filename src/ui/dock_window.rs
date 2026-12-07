@@ -1839,7 +1839,17 @@ impl DockApp {
                         } else {
                             self.state.start_launch_bounce(&app_key);
                             self.set_high_fps(true);
-                            launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
+                            if let Some((riot_target, riot_args)) =
+                                crate::platform::resolve_riot_client_launch_with_name(
+                                    &app.name,
+                                    &app.path,
+                                    app.args.as_deref(),
+                                )
+                            {
+                                launch_app(&riot_target, riot_args.as_deref(), None);
+                            } else {
+                                launch_app(&app.path, app.args.as_deref(), app.aumid.as_deref());
+                            }
                             self.schedule_delayed_window_refresh(300);
                         }
                     }
