@@ -959,3 +959,67 @@ fn riot_league_of_legends_launch_detection_and_window_matching() {
     assert!(stems.contains(&"leagueclientux.exe".to_string()));
     assert!(stems.contains(&"leagueclient.exe".to_string()));
 }
+
+#[test]
+fn universal_url_shortcut_parsing_auxiliary_filter_and_running_game_tokens() {
+    use macdock::config::PinnedApp;
+    use macdock::platform::{
+        collect_running_app_match_tokens, is_auxiliary_shortcut_stem, parse_url_shortcut_info,
+    };
+    use macdock::state::dock_state::pinned_app_candidate_stems;
+
+    // 1. Auxiliary shortcut blocklist rejects uninstallers/docs and keeps real games/apps
+    assert!(is_auxiliary_shortcut_stem("Uninstall Counter-Strike 2"));
+    assert!(is_auxiliary_shortcut_stem("Gỡ cài đặt Zalo"));
+    assert!(is_auxiliary_shortcut_stem("Game README"));
+    assert!(!is_auxiliary_shortcut_stem("Counter-Strike 2"));
+    assert!(!is_auxiliary_shortcut_stem("League of Legends"));
+    assert!(!is_auxiliary_shortcut_stem("Genshin Impact"));
+
+    // 2. Running game path token extraction skips generic dirs (steamapps/common/bin/win64)
+    let tokens = collect_running_app_match_tokens(
+        "cs2",
+        r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
+    );
+    assert!(tokens.contains(&"cs2".to_string()));
+    assert!(!tokens.contains(&"win64".to_string()));
+    assert!(!tokens.contains(&"bin".to_string()));
+    assert!(!tokens.contains(&"common".to_string()));
+    assert!(!tokens.contains(&"steamapps".to_string()));
+
+    let gi_tokens = collect_running_app_match_tokens(
+        "GenshinImpact",
+        r"C:\Program Files\Genshin Impact\Genshin Impact game\GenshinImpact.exe",
+    );
+    assert!(gi_tokens.contains(&"genshinimpact".to_string()));
+
+    // 3. Parse a Steam/Epic `.url` Internet Shortcut & match its IconFile `.exe` stem
+    let tmp_dir = std::env::temp_dir().join("macdock_url_shortcut_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp url dir");
+    let url_file = tmp_dir.join("Counter-Strike 2.url");
+    std::fs::write(
+        &url_file,
+        "[InternetShortcut]\r\nURL=steam://rungameid/730\r\nIconIndex=0\r\nIconFile=D:\\Steam\\steamapps\\common\\CS2\\cs2.exe\r\n",
+    )
+    .expect("write .url shortcut");
+
+    let parsed = parse_url_shortcut_info(&url_file.to_string_lossy()).expect("parse .url");
+    assert_eq!(parsed.0.as_deref(), Some("steam://rungameid/730"));
+    assert_eq!(
+        parsed.1,
+        Some((r"D:\Steam\steamapps\common\CS2\cs2.exe".to_string(), 0))
+    );
+
+    let pinned_url = PinnedApp {
+        name: "Counter-Strike 2".into(),
+        path: url_file.to_string_lossy().into_owned(),
+        args: None,
+        aumid: None,
+    };
+    let stems = pinned_app_candidate_stems(&pinned_url, None);
+    assert!(stems.contains(&"cs2.exe".to_string()));
+    assert!(stems.contains(&"counter-strike 2.exe".to_string()));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

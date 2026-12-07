@@ -38,7 +38,7 @@ use crate::platform::window_tracker::{
 use crate::platform::{
     allow_uipi_messages_for_window, can_launch_as_admin, copy_text_to_clipboard,
     is_process_elevated, launch_app, launch_app_as_admin, open_file_with_app,
-    open_start_menu_reliable, resolve_shortcut_target, reveal_in_explorer, shell_open, to_wide,
+    open_start_menu_reliable, reveal_in_explorer, shell_open, to_wide,
     RectI,
 };
 use crate::render::muelle_scene::{compute_slot_rect, MuelleScene, ScenePillDips, SlotVisualSpec};
@@ -1902,28 +1902,11 @@ impl DockApp {
                 }
             }
             DockSlotItem::MinimizedWindow { window } => {
-                let mut animated = false;
-                if self.state.config.window_zoom_animation {
-                    let (dx, dy) = self.slot_screen_center(hidx);
-                    let mon = self.state.active_monitor();
-                    let icon_px = (self.state.config.icon_size * self.dpi_scale).round() as i32;
-                    if self.zoom_animator.start_restore(
-                        window.hwnd,
-                        dx,
-                        dy,
-                        icon_px,
-                        mon.bounds,
-                        self.state.config.position,
-                        Some(self.visual_hwnd),
-                        self.state.config.genie_speed_secs,
-                    ) {
-                        self.set_high_fps(true);
-                        animated = true;
-                    }
-                }
-                if !animated {
-                    focus_window(window.hwnd);
-                }
+                // Restore & focus immediately on mouse click (native Windows foreground permission,
+                // zero 300ms timer delay!) while re-enabling smooth native Windows DWM transitions.
+                self.zoom_animator.flush_pending();
+                set_dwm_transitions_disabled(window.hwnd, false);
+                focus_window(window.hwnd);
                 self.pending_window_refresh = true;
                 self.schedule_delayed_window_refresh(220);
             }
@@ -2779,39 +2762,9 @@ impl DockApp {
                     self.pending_window_refresh = true;
                 }
                 UiCommand::RestoreMinimized(h) => {
-                    let mut animated = false;
-                    if self.state.config.window_zoom_animation {
-                        let slot_idx = self.state.slots.iter().position(|s| match s {
-                            DockSlotItem::MinimizedWindow { window } => window.hwnd == h,
-                            DockSlotItem::PinnedApp { windows, .. }
-                            | DockSlotItem::RunningApp { windows, .. } => {
-                                windows.iter().any(|w| w.hwnd == h)
-                            }
-                            _ => false,
-                        });
-                        if let Some(sidx) = slot_idx {
-                            let (dx, dy) = self.slot_screen_center(sidx);
-                            let mon = self.state.active_monitor();
-                            let icon_px =
-                                (self.state.config.icon_size * self.dpi_scale).round() as i32;
-                            if self.zoom_animator.start_restore(
-                                h,
-                                dx,
-                                dy,
-                                icon_px,
-                                mon.bounds,
-                                self.state.config.position,
-                                Some(self.visual_hwnd),
-                                self.state.config.genie_speed_secs,
-                            ) {
-                                self.set_high_fps(true);
-                                animated = true;
-                            }
-                        }
-                    }
-                    if !animated {
-                        focus_window(h);
-                    }
+                    self.zoom_animator.flush_pending();
+                    set_dwm_transitions_disabled(h, false);
+                    focus_window(h);
                     self.pending_window_refresh = true;
                     self.schedule_delayed_window_refresh(220);
                 }
@@ -3277,37 +3230,18 @@ impl DockApp {
         let has_real_visible = live_hwnds.iter().any(|&h| is_real_visible_window_live(h));
         let all_minimized = !has_real_visible && !minimized_hwnds.is_empty();
         let is_foreground = is_group_foreground_live(&live_hwnds);
-        let speed = self.state.config.genie_speed_secs;
 
         if all_minimized {
-            // Restore secondary minimized windows first so the primary Genie-animated window ends on top!
+            // Restore & focus immediately on mouse click (native Windows foreground permission,
+            // zero 300ms timer delay!) so apps ALWAYS come straight to the front like Windows Taskbar.
+            self.zoom_animator.flush_pending();
             for &h in minimized_hwnds.iter().skip(1) {
+                set_dwm_transitions_disabled(h, false);
                 focus_window(h);
             }
             let first_hwnd = minimized_hwnds[0];
-            let mut animated = false;
-            if self.state.config.window_zoom_animation {
-                let (dx, dy) = self.slot_screen_center(slot_idx);
-                let dock_mon = self.state.active_monitor();
-                let icon_px = (self.state.config.icon_size * self.dpi_scale).round() as i32;
-                // Exact Muelle GPU Composition restore flight across single OR multiple monitors!
-                if self.zoom_animator.start_restore(
-                    first_hwnd,
-                    dx,
-                    dy,
-                    icon_px,
-                    dock_mon.bounds,
-                    self.state.config.position,
-                    Some(self.visual_hwnd),
-                    speed,
-                ) {
-                    self.set_high_fps(true);
-                    animated = true;
-                }
-            }
-            if !animated {
-                focus_window(first_hwnd);
-            }
+            set_dwm_transitions_disabled(first_hwnd, false);
+            focus_window(first_hwnd);
             self.pending_window_refresh = true;
             self.schedule_delayed_window_refresh(220);
         } else if is_foreground {
@@ -3346,7 +3280,8 @@ impl DockApp {
             self.schedule_delayed_window_refresh(220);
             self.set_high_fps(true);
         } else {
-            // App is visible in the background -> bring cleanly to front!
+            // App is visible in the background -> bring cleanly to front immediately!
+            self.zoom_animator.flush_pending();
             focus_app_windows(&live_hwnds);
             self.pending_window_refresh = true;
             self.schedule_delayed_window_refresh(220);
@@ -3914,34 +3849,16 @@ unsafe extern "system" fn dock_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Resolves plain `.lnk` shortcuts (without custom arguments and not Squirrel `Update.exe`)
-/// directly to their target `.exe` path so pinned icons match running windows cleanly.
-/// If a Desktop `.lnk` cannot be unwrapped (e.g. Shell/Riot PIDL shortcut or custom args),
-/// prefers a permanent Start Menu `.lnk` copy when available so cleaning up the Desktop never breaks the Dock!
+/// Preserves Windows `.lnk` and `.url` shortcuts intact (exact Windows Taskbar behavior: keeps
+/// launcher arguments, `Start in`, UAC `Run as administrator` flags, and Steam/Epic/Riot protocols).
+/// For Desktop shortcuts, prefers a permanent Start Menu / Taskbar-pinned copy or persists a copy in
+/// `%APPDATA%\MacDock\Pinned\` so cleaning up the Desktop never breaks pinned Dock icons!
 fn resolve_pin_candidate(raw_path: String) -> (String, String) {
     let fallback_name = friendly_app_name(&raw_path, "App");
-    if let Some((target, args)) = resolve_shortcut_target(&raw_path) {
-        let is_update_stub = Path::new(&target)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.eq_ignore_ascii_case("update.exe"))
-            .unwrap_or(false);
-        if args.is_none()
-            && !is_update_stub
-            && !crate::platform::shortcut_needs_direct_launch(&raw_path, &target)
-            && Path::new(&target).exists()
-        {
-            let name = friendly_app_name(&target, &fallback_name);
-            return (name, target);
-        }
-    }
     let lower = raw_path.to_ascii_lowercase();
-    if lower.ends_with(".lnk") && lower.contains("\\desktop\\") {
-        if let Some(start_lnk) =
-            crate::platform::find_start_menu_shortcut_for_app(&fallback_name, &raw_path)
-        {
-            return (fallback_name, start_lnk);
-        }
+    if lower.ends_with(".lnk") || lower.ends_with(".url") {
+        let preserved = crate::platform::preserve_desktop_shortcut(&fallback_name, &raw_path);
+        return (fallback_name, preserved);
     }
     (fallback_name, raw_path)
 }

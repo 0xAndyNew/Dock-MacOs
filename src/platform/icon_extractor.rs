@@ -468,6 +468,16 @@ fn extract_best_windows_icon(path: &str, fallback_hwnd: Option<isize>) -> Option
         }
     }
 
+    // 0b. If pinned item is a `.url` Internet Shortcut (Steam / Epic Games), resolve its explicit
+    //     `IconFile=` + `IconIndex=` directly so game icons never render as generic browser globes!
+    if lower.ends_with(".url") {
+        if let Some((_, Some((ic_path, ic_idx)))) = crate::platform::parse_url_shortcut_info(path) {
+            if let Some(img) = extract_from_resource_file(&ic_path, ic_idx) {
+                return Some(img);
+            }
+        }
+    }
+
     // 1. For .exe / .ico / .dll programs, extract directly from the file's own icon resources FIRST!
     //    Avoids IShellItemImageFactory returning a blank white document frame around 32/48px icons.
     if lower.ends_with(".exe") || lower.ends_with(".ico") || lower.ends_with(".dll") {

@@ -13,7 +13,8 @@ use crate::platform::window_tracker::{
     TrackedWindow,
 };
 use crate::platform::{
-    extract_process_start_exe, infer_riot_launch_product_with_name, is_windows_dark_mode,
+    extract_process_start_exe, find_canonical_shortcut_for_running_app,
+    infer_riot_launch_product_with_name, is_windows_dark_mode, parse_url_shortcut_info,
     resolve_riot_client_launch_with_name, resolve_shortcut_target, RectI,
 };
 use std::collections::HashMap;
@@ -861,6 +862,19 @@ pub fn pinned_app_candidate_stems(
         }
         if let Some(lnk_stem) = fname.strip_suffix(".lnk") {
             push_unique(format!("{}.exe", lnk_stem));
+        } else if let Some(url_stem) = fname.strip_suffix(".url") {
+            push_unique(format!("{}.exe", url_stem));
+            if let Some((_, Some((icon_file, _)))) = parse_url_shortcut_info(&pinned.path) {
+                if let Some(ic_fname) = Path::new(&icon_file)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                {
+                    if ic_fname.ends_with(".exe") {
+                        push_unique(ic_fname);
+                    }
+                }
+            }
         } else if fname != "update.exe" && !key.starts_with("shell:appsfolder\\") {
             push_unique(fname);
         }
@@ -935,6 +949,12 @@ pub fn build_pinned_app_from_running(
         } else {
             String::new()
         }
+    } else if let Some(canonical_shortcut) =
+        find_canonical_shortcut_for_running_app(name, trimmed_path)
+    {
+        // Universal Windows-native shortcut pinning: preserves launcher arguments, Start-in,
+        // UAC flags, and Steam/Epic/Battle.net/EA/Ubisoft/Riot `.lnk`/`.url` protocols!
+        canonical_shortcut
     } else {
         trimmed_path.to_string()
     };

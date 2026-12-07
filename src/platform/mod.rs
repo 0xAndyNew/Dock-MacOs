@@ -696,8 +696,137 @@ pub fn normalize_match_token(s: &str) -> String {
         .collect()
 }
 
-/// Searches Windows Start Menu shortcut folders (`ProgramData` + `APPDATA`) for a `.lnk`
-/// matching `name` or `path`'s filename stem (space- & case-insensitive).
+/// Parses a Windows Internet Shortcut (`.url`, used by Steam, Epic Games, web shortcuts)
+/// and extracts `(optional_url, optional_(icon_file, icon_index))`.
+pub fn parse_url_shortcut_info(url_path: &str) -> Option<(Option<String>, Option<(String, i32)>)> {
+    if !url_path.to_ascii_lowercase().ends_with(".url") {
+        return None;
+    }
+    let bytes = std::fs::read(url_path).ok()?;
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let mut url: Option<String> = None;
+    let mut icon_file: Option<String> = None;
+    let mut icon_index: i32 = 0;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('[') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            if key.eq_ignore_ascii_case("url") && !val.is_empty() {
+                url = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("iconfile") && !val.is_empty() {
+                icon_file = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("iconindex") {
+                if let Ok(idx) = val.parse::<i32>() {
+                    icon_index = idx;
+                }
+            }
+        }
+    }
+
+    let icon = icon_file.map(|f| (f, icon_index));
+    if url.is_none() && icon.is_none() {
+        None
+    } else {
+        Some((url, icon))
+    }
+}
+
+/// Returns `true` for auxiliary non-app shortcut names (Uninstallers, ReadMe, Manuals, Websites)
+/// that must never be picked as the canonical launcher for an application or game.
+pub fn is_auxiliary_shortcut_stem(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    const BLOCKLIST: &[&str] = &[
+        "uninstall",
+        "uninst",
+        "gỡ cài đặt",
+        "go cai dat",
+        "readme",
+        "read me",
+        "manual",
+        "documentation",
+        "website",
+        "web site",
+        "release notes",
+        "changelog",
+        "crash reporter",
+        "bug report",
+        "support",
+        "help",
+    ];
+    BLOCKLIST.iter().any(|w| lower.contains(w))
+}
+
+fn is_shortcut_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
+        .unwrap_or(false)
+}
+
+fn collect_shortcut_search_roots(include_desktop: bool) -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        // 1. User's native Windows Taskbar pinned shortcuts (highest priority — exact Taskbar pins!)
+        roots.push(
+            std::path::Path::new(&appdata)
+                .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
+        );
+        // 2. Per-user Start Menu (Steam `.url`, Squirrel/Electron apps, Store shortcuts)
+        roots.push(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        // 3. Machine-wide Start Menu (Riot, Epic, Battle.net, EA, Ubisoft, Win32 apps)
+        roots.push(std::path::Path::new(&progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if include_desktop {
+        if let Some(desk) = dirs::desktop_dir() {
+            roots.push(desk);
+        }
+        if let Ok(public) = std::env::var("PUBLIC") {
+            roots.push(std::path::Path::new(&public).join("Desktop"));
+        }
+    }
+    roots.into_iter().filter(|r| r.is_dir()).collect()
+}
+
+fn enumerate_shortcuts_in_root(root: &std::path::Path, max_depth: usize) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if depth < max_depth {
+                    stack.push((p, depth + 1));
+                }
+            } else if is_shortcut_ext(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Searches Windows Taskbar-pinned & Start Menu shortcut folders (`User Pinned\TaskBar`,
+/// `APPDATA`, `ProgramData`) for a `.lnk` or `.url` matching `name` or `path`'s filename stem
+/// (space- & case-insensitive), ignoring uninstallers and documentation shortcuts.
 pub fn find_start_menu_shortcut_for_app(name: &str, path: &str) -> Option<String> {
     let mut targets: Vec<String> = Vec::new();
     let name_tok = normalize_match_token(name);
@@ -717,46 +846,230 @@ pub fn find_start_menu_shortcut_for_app(name: &str, path: &str) -> Option<String
         return None;
     }
 
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Ok(progdata) = std::env::var("ProgramData") {
-        roots.push(std::path::Path::new(&progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-
-    let mut stack: Vec<(std::path::PathBuf, usize)> = roots
-        .into_iter()
-        .filter(|r| r.is_dir())
-        .map(|r| (r, 0))
-        .collect();
-
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if depth < 4 {
-                    stack.push((p, depth + 1));
+    for root in collect_shortcut_search_roots(false) {
+        for p in enumerate_shortcuts_in_root(&root, 4) {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if is_auxiliary_shortcut_stem(stem) {
+                    continue;
                 }
-            } else if p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("lnk"))
-                .unwrap_or(false)
-            {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    let cand_tok = normalize_match_token(stem);
-                    if targets.iter().any(|t| t == &cand_tok) {
-                        return Some(p.to_string_lossy().into_owned());
-                    }
+                let cand_tok = normalize_match_token(stem);
+                if targets.iter().any(|t| t == &cand_tok) {
+                    return Some(p.to_string_lossy().into_owned());
                 }
             }
         }
     }
     None
+}
+
+/// Persists a pinned Desktop `.lnk` or `.url` shortcut so deleting Desktop clutter never breaks
+/// the Dock — matching Windows Taskbar's own `User Pinned\TaskBar\` design:
+/// 1. Prefers an existing permanent shortcut in Windows Taskbar Pinned or Start Menu.
+/// 2. Otherwise copies the small `.lnk`/`.url` file into `%APPDATA%\MacDock\Pinned\`.
+pub fn preserve_desktop_shortcut(name: &str, shortcut_path: &str) -> String {
+    let lower = shortcut_path.to_ascii_lowercase();
+    if !(lower.ends_with(".lnk") || lower.ends_with(".url")) || !lower.contains("\\desktop\\") {
+        return shortcut_path.to_string();
+    }
+    if let Some(perm) = find_start_menu_shortcut_for_app(name, shortcut_path) {
+        return perm;
+    }
+    let src = std::path::Path::new(shortcut_path);
+    if !src.is_file() {
+        return shortcut_path.to_string();
+    }
+    if let (Some(cfg_dir), Some(file_name)) = (dirs::config_dir(), src.file_name()) {
+        let pinned_dir = cfg_dir.join("MacDock").join("Pinned");
+        if std::fs::create_dir_all(&pinned_dir).is_ok() {
+            let dst = pinned_dir.join(file_name);
+            if std::fs::copy(src, &dst).is_ok() {
+                return dst.to_string_lossy().into_owned();
+            }
+        }
+    }
+    shortcut_path.to_string()
+}
+
+/// Pure token-collection helper extracting meaningful app/game tokens from a running executable's
+/// display name, filename stem, and non-generic install folder names (e.g. `steamapps\common\<Game>`).
+pub fn collect_running_app_match_tokens(name: &str, exe_path: &str) -> Vec<String> {
+    const GENERIC_DIRS: &[&str] = &[
+        "bin",
+        "bin64",
+        "bin32",
+        "binaries",
+        "win64",
+        "win32",
+        "x64",
+        "x86",
+        "game",
+        "games",
+        "common",
+        "steamapps",
+        "program files",
+        "program files (x86)",
+        "programs",
+        "appdata",
+        "local",
+        "roaming",
+        "windows",
+        "system32",
+        "users",
+        "riot games",
+        "epic games",
+        "steam",
+        "ubisoft",
+        "ubisoft game launcher",
+        "ea games",
+        "electronic arts",
+        "battle.net",
+    ];
+    let mut tokens: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let tok = normalize_match_token(raw);
+        if tok.len() >= 3 && !tokens.iter().any(|t| t == &tok) {
+            tokens.push(tok);
+        }
+    };
+    push(name);
+    let p = std::path::Path::new(exe_path);
+    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+        push(stem);
+    }
+    let mut dir = p.parent();
+    for _ in 0..3 {
+        let Some(d) = dir else { break };
+        if let Some(folder) = d.file_name().and_then(|s| s.to_str()) {
+            let fl = folder.trim().to_ascii_lowercase();
+            if !fl.starts_with("app-") && !GENERIC_DIRS.contains(&fl.as_str()) {
+                push(folder);
+            }
+        }
+        dir = d.parent();
+    }
+    tokens
+}
+
+/// Universal Windows-native shortcut lookup for ANY running application or game (Steam, Epic,
+/// Riot, Battle.net, EA, Ubisoft, HoYoverse, Squirrel/Discord, Chrome profiles, etc.).
+/// Searches `User Pinned\TaskBar`, Start Menu (`APPDATA` & `ProgramData`), and Desktop for the
+/// canonical `.lnk` or `.url` shortcut so pinning a running app preserves all launcher args & icons!
+pub fn find_canonical_shortcut_for_running_app(name: &str, exe_path: &str) -> Option<String> {
+    let trimmed = exe_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower_exe = trimmed.to_ascii_lowercase();
+    if lower_exe.starts_with("ms-settings:")
+        || lower_exe.starts_with("shell:")
+        || lower_exe.ends_with(".lnk")
+        || lower_exe.ends_with(".url")
+        || lower_exe.contains("\\windows\\")
+        || lower_exe.contains("\\program files\\windowsapps\\")
+    {
+        return None;
+    }
+
+    let exe_fname = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let tokens = collect_running_app_match_tokens(name, trimmed);
+    let exe_dir = std::path::Path::new(trimmed)
+        .parent()
+        .map(|d| d.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut exact_target_match: Option<String> = None;
+    let mut launcher_shortcut_match: Option<String> = None;
+
+    for root in collect_shortcut_search_roots(true) {
+        let is_desktop = root
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("\\desktop");
+        let max_depth = if is_desktop { 0 } else { 4 };
+
+        for p in enumerate_shortcuts_in_root(&root, max_depth) {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_auxiliary_shortcut_stem(stem) {
+                continue;
+            }
+            let p_str = p.to_string_lossy().into_owned();
+            let p_lower = p_str.to_ascii_lowercase();
+
+            if p_lower.ends_with(".lnk") {
+                if let Some((target, args)) = resolve_shortcut_target(&p_str) {
+                    let t_lower = target.trim().trim_matches('"').to_ascii_lowercase();
+                    // 1. Direct target `.exe` match or Squirrel `--processStart=<exe>` match
+                    let squirrel_match = args
+                        .as_deref()
+                        .and_then(extract_process_start_exe)
+                        .map(|ps| !exe_fname.is_empty() && ps.eq_ignore_ascii_case(&exe_fname))
+                        .unwrap_or(false);
+                    if t_lower == lower_exe || squirrel_match {
+                        if exact_target_match.is_none() {
+                            exact_target_match = Some(p_str.clone());
+                        }
+                        // First hit in TaskBar Pinned / Start Menu is already canonical -> return immediately!
+                        if !is_desktop {
+                            return Some(p_str);
+                        }
+                        continue;
+                    }
+                    // 2. Launcher `.lnk` with custom arguments whose name matches the running game/app
+                    if args.is_some() && launcher_shortcut_match.is_none() {
+                        let cand_tok = normalize_match_token(stem);
+                        if tokens.iter().any(|t| t == &cand_tok) {
+                            launcher_shortcut_match = Some(p_str);
+                        }
+                    }
+                }
+            } else if p_lower.ends_with(".url") {
+                if let Some((url, icon)) = parse_url_shortcut_info(&p_str) {
+                    let is_game_protocol = url
+                        .as_deref()
+                        .map(|u| {
+                            let ul = u.to_ascii_lowercase();
+                            ul.starts_with("steam://")
+                                || ul.starts_with("com.epicgames.launcher://")
+                                || ul.starts_with("uplay://")
+                                || ul.starts_with("battlenet://")
+                                || ul.starts_with("origin://")
+                                || ul.starts_with("ea://")
+                                || ul.starts_with("roblox-player:")
+                        })
+                        .unwrap_or(false);
+                    let icon_in_same_dir = icon
+                        .as_ref()
+                        .map(|(ic, _)| {
+                            let icl = ic.to_ascii_lowercase();
+                            icl == lower_exe
+                                || (!exe_dir.is_empty() && icl.starts_with(&exe_dir))
+                        })
+                        .unwrap_or(false);
+                    let cand_tok = normalize_match_token(stem);
+                    let token_match = tokens.iter().any(|t| t == &cand_tok);
+
+                    if icon_in_same_dir || (is_game_protocol && token_match) {
+                        if !is_desktop {
+                            return Some(p_str);
+                        }
+                        if launcher_shortcut_match.is_none() {
+                            launcher_shortcut_match = Some(p_str);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    exact_target_match
+        .or(launcher_shortcut_match)
+        .map(|found| preserve_desktop_shortcut(name, &found))
 }
 
 /// Rewrites a stale user-profile path (`C:\Users\<old_user>\<subpath>`) to the current user's
@@ -853,24 +1166,10 @@ pub fn heal_missing_pinned_path(name: &str, missing_path: &str) -> Option<String
         return Some(updated_exe);
     }
 
-    if let Some(start_lnk) = find_start_menu_shortcut_for_app(name, trimmed) {
-        // Prefer resolving plain `.lnk` shortcuts directly to their target `.exe` (unless it's
-        // a Squirrel `Update.exe`, has custom args, or is a Shell/PIDL shortcut with empty target).
-        if let Some((target, args)) = resolve_shortcut_target(&start_lnk) {
-            let is_update_stub = std::path::Path::new(&target)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("update.exe"))
-                .unwrap_or(false);
-            if args.is_none()
-                && !is_update_stub
-                && !shortcut_needs_direct_launch(&start_lnk, &target)
-                && std::path::Path::new(&target).exists()
-            {
-                return Some(target);
-            }
-        }
-        return Some(start_lnk);
+    if let Some(start_shortcut) = find_start_menu_shortcut_for_app(name, trimmed) {
+        // Keep the canonical Windows `.lnk`/`.url` shortcut intact (preserves arguments, Start-in,
+        // RunAs UAC flags, and launcher protocols for Steam/Epic/Riot/Battle.net/etc.).
+        return Some(start_shortcut);
     }
 
     None
