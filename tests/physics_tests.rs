@@ -177,6 +177,15 @@ fn fullscreen_game_classifier_distinguishes_games_from_maximized_apps() {
         false,
     ));
 
+    // 1b. Maximized frameless Electron/Chromium window (WS_POPUP | WS_THICKFRAME, is_zoomed=true) -> NOT a game!
+    assert!(!is_borderless_fullscreen_window(
+        mon,
+        mon,
+        WS_POPUP | WS_THICKFRAME,
+        true,
+        false,
+    ));
+
     // 2. Borderless fullscreen game (e.g. League of Legends / Valorant with WS_POPUP, no caption) -> TRUE!
     assert!(is_borderless_fullscreen_window(mon, mon, WS_POPUP, false, false));
 

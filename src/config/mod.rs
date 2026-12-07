@@ -310,7 +310,7 @@ pub struct DockConfig {
 impl Default for DockConfig {
     fn default() -> Self {
         Self {
-            config_version: 7,
+            config_version: 8,
             icon_size: 48.0, // Muelle DEFAULT icon size (48px + 12px gap + 9px padding = 66px height)
             magnification: true,
             magnification_scale: 1.62,

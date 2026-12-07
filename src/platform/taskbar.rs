@@ -12,17 +12,26 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_NEW,
-    ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+    ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABM_WINDOWPOSCHANGED, ABS_AUTOHIDE,
+    APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, LWA_ALPHA, SW_SHOW,
-    WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW,
+    GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow, PostMessageW, RegisterClassW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SPIF_SENDCHANGE,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -218,6 +227,7 @@ pub fn ensure_taskbar_hidden() {
 
 /// Unconditionally restores the native Windows Taskbar visibility AND original auto-hide setting.
 pub fn restore_windows_taskbar() {
+    restore_all_spi_work_areas();
     let bars = find_all_taskbars();
     for hwnd in bars {
         set_ghost(hwnd, false);
@@ -253,6 +263,7 @@ impl TaskbarSafetyGuard {
     pub fn install(hide_now: bool) -> Self {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            restore_all_spi_work_areas();
             restore_windows_taskbar();
             prev_hook(info);
         }));
@@ -277,6 +288,7 @@ impl Drop for TaskbarSafetyGuard {
 }
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    restore_all_spi_work_areas();
     restore_windows_taskbar();
     BOOL(0)
 }
@@ -364,5 +376,361 @@ impl AppBarReservation {
 impl Drop for AppBarReservation {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+/// Computes the exact screen-edge space (in DIPs) needed by a pinned Dock so maximized
+/// and snapped windows sit cleanly above/beside the glass pill and its outer rim.
+pub fn compute_pinned_dock_reserve_dips(icon_size: f32) -> f32 {
+    let base = icon_size.clamp(32.0, 96.0);
+    let padding = (base * (9.0 / 48.0)).max(6.0);
+    let pill_thickness = base + 2.0 * padding;
+    let edge_margin = 10.0_f32;
+    let rim_clearance = 6.0_f32;
+    (pill_thickness + edge_margin + rim_clearance).ceil()
+}
+
+/// Carves `thickness_px` from `edge` of `base_work_area`, clamped inside `monitor_bounds`
+/// while preserving at least 200px of usable space along the carved axis.
+pub fn compute_target_work_area(
+    monitor_bounds: RectI,
+    base_work_area: RectI,
+    edge: AppBarEdge,
+    thickness_px: i32,
+) -> RectI {
+    let t = thickness_px.max(0);
+    let mut w = RectI::new(
+        base_work_area.left.max(monitor_bounds.left),
+        base_work_area.top.max(monitor_bounds.top),
+        base_work_area.right.min(monitor_bounds.right),
+        base_work_area.bottom.min(monitor_bounds.bottom),
+    );
+    match edge {
+        AppBarEdge::Bottom => {
+            let min_bottom = (w.top + 200).min(monitor_bounds.bottom);
+            let target_bottom = (monitor_bounds.bottom - t).max(min_bottom);
+            w.bottom = w.bottom.min(target_bottom);
+        }
+        AppBarEdge::Top => {
+            let max_top = (w.bottom - 200).max(monitor_bounds.top);
+            let target_top = (monitor_bounds.top + t).min(max_top);
+            w.top = w.top.max(target_top);
+        }
+        AppBarEdge::Left => {
+            let max_left = (w.right - 200).max(monitor_bounds.left);
+            let target_left = (monitor_bounds.left + t).min(max_left);
+            w.left = w.left.max(target_left);
+        }
+        AppBarEdge::Right => {
+            let min_right = (w.left + 200).min(monitor_bounds.right);
+            let target_right = (monitor_bounds.right - t).max(min_right);
+            w.right = w.right.min(target_right);
+        }
+    }
+    w
+}
+
+/// Verifies whether `live_work` actually reserves at least `thickness_px` (with 2px tolerance)
+/// along `edge` of `monitor_bounds`.
+pub fn work_area_satisfies_reservation(
+    live_work: RectI,
+    monitor_bounds: RectI,
+    edge: AppBarEdge,
+    thickness_px: i32,
+) -> bool {
+    if live_work.width() <= 0 || live_work.height() <= 0 {
+        return false;
+    }
+    let t = thickness_px.max(0);
+    match edge {
+        AppBarEdge::Bottom => live_work.bottom <= monitor_bounds.bottom - t + 2,
+        AppBarEdge::Left => live_work.left >= monitor_bounds.left + t - 2,
+        AppBarEdge::Right => live_work.right <= monitor_bounds.right - t + 2,
+        AppBarEdge::Top => live_work.top >= monitor_bounds.top + t - 2,
+    }
+}
+
+static SPI_WORKAREA_BACKUPS: OnceLock<Mutex<Vec<(RectI, RectI)>>> = OnceLock::new();
+static ANCHOR_CLASS_ONCE: Once = Once::new();
+
+fn spi_workarea_backups() -> &'static Mutex<Vec<(RectI, RectI)>> {
+    SPI_WORKAREA_BACKUPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_spi_workarea_backup(monitor_bounds: RectI, restore_work_area: RectI) {
+    if let Ok(mut list) = spi_workarea_backups().lock() {
+        if !list.iter().any(|(m, _)| *m == monitor_bounds) {
+            list.push((monitor_bounds, restore_work_area));
+        }
+    }
+}
+
+fn remove_spi_workarea_backup(monitor_bounds: RectI) {
+    if let Ok(mut list) = spi_workarea_backups().lock() {
+        list.retain(|(m, _)| *m != monitor_bounds);
+    }
+}
+
+fn apply_spi_work_area(work_area: RectI) {
+    let mut rc = RECT::from(work_area);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut _),
+            SPIF_SENDCHANGE,
+        );
+    }
+}
+
+/// Restores any monitor work areas modified via `SPI_SETWORKAREA` fallback.
+pub fn restore_all_spi_work_areas() {
+    let entries: Vec<(RectI, RectI)> = if let Ok(mut list) = spi_workarea_backups().lock() {
+        list.drain(..).collect()
+    } else {
+        Vec::new()
+    };
+    for (_, restore_rect) in entries {
+        apply_spi_work_area(restore_rect);
+    }
+}
+
+/// Queries the live Windows work area (`rcWork`) for the monitor matching `monitor_bounds`.
+pub fn query_monitor_work_area(monitor_bounds: RectI) -> Option<RectI> {
+    let mon_rc = RECT::from(monitor_bounds);
+    unsafe {
+        let hmon = MonitorFromRect(&mon_rc, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            Some(RectI::from(mi.rcWork))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe extern "system" fn anchor_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if (0x8000..=0xBFFF).contains(&msg) {
+        let notify_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if notify_ptr != 0 {
+            let _ = PostMessageW(HWND(notify_ptr as *mut _), msg, wparam, lparam);
+            return LRESULT(0);
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn create_appbar_anchor_window(notify_hwnd: HWND, rect: RectI) -> Option<HWND> {
+    let cls = to_wide("MacDockAppBarAnchorClass");
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        ANCHOR_CLASS_ONCE.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(anchor_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        });
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .ok()?;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, notify_hwnd.0 as isize);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        Some(hwnd)
+    }
+}
+
+/// Manages a pinned Dock screen-edge work-area reservation using a dedicated click-through
+/// AppBar anchor window plus an `SPI_SETWORKAREA` fallback when Windows ignores `SHAppBarMessage`.
+pub struct DockWorkAreaReservation {
+    anchor_hwnd: HWND,
+    appbar: Option<AppBarReservation>,
+    monitor_bounds: RectI,
+    edge: AppBarEdge,
+    thickness_px: i32,
+    reserved_work_area: RectI,
+    spi_fallback_active: bool,
+    spi_restore_work_area: RectI,
+}
+
+impl DockWorkAreaReservation {
+    pub fn reserve(
+        notify_hwnd: HWND,
+        callback_msg: u32,
+        monitor_bounds: RectI,
+        current_work_area: RectI,
+        edge: AppBarEdge,
+        thickness_px: i32,
+        hide_windows_taskbar: bool,
+    ) -> Self {
+        let t = thickness_px.max(1);
+        let desired_strip = match edge {
+            AppBarEdge::Bottom => RectI::new(
+                monitor_bounds.left,
+                (monitor_bounds.bottom - t).max(monitor_bounds.top),
+                monitor_bounds.right,
+                monitor_bounds.bottom,
+            ),
+            AppBarEdge::Top => RectI::new(
+                monitor_bounds.left,
+                monitor_bounds.top,
+                monitor_bounds.right,
+                (monitor_bounds.top + t).min(monitor_bounds.bottom),
+            ),
+            AppBarEdge::Left => RectI::new(
+                monitor_bounds.left,
+                monitor_bounds.top,
+                (monitor_bounds.left + t).min(monitor_bounds.right),
+                monitor_bounds.bottom,
+            ),
+            AppBarEdge::Right => RectI::new(
+                (monitor_bounds.right - t).max(monitor_bounds.left),
+                monitor_bounds.top,
+                monitor_bounds.right,
+                monitor_bounds.bottom,
+            ),
+        };
+
+        let anchor_hwnd = create_appbar_anchor_window(notify_hwnd, desired_strip).unwrap_or_default();
+        let mut appbar = if !anchor_hwnd.0.is_null() {
+            let mut bar = AppBarReservation::new(anchor_hwnd, callback_msg);
+            let assigned = bar.set_position(edge, desired_strip);
+            unsafe {
+                let _ = SetWindowPos(
+                    anchor_hwnd,
+                    HWND_TOPMOST,
+                    assigned.left,
+                    assigned.top,
+                    assigned.width().max(1),
+                    assigned.height().max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let mut abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: anchor_hwnd,
+                    uEdge: edge.to_win32(),
+                    rc: RECT::from(assigned),
+                    ..Default::default()
+                };
+                SHAppBarMessage(ABM_WINDOWPOSCHANGED, &mut abd);
+            }
+            Some(bar)
+        } else {
+            None
+        };
+
+        let live_work = query_monitor_work_area(monitor_bounds).unwrap_or(current_work_area);
+        let (reserved_work_area, spi_fallback_active, spi_restore_work_area) =
+            if !work_area_satisfies_reservation(live_work, monitor_bounds, edge, t) {
+                let base = if hide_windows_taskbar {
+                    monitor_bounds
+                } else {
+                    live_work
+                };
+                let target_work = compute_target_work_area(monitor_bounds, base, edge, t);
+                apply_spi_work_area(target_work);
+                record_spi_workarea_backup(monitor_bounds, base);
+                let after = query_monitor_work_area(monitor_bounds).unwrap_or(target_work);
+                (after, true, base)
+            } else {
+                (live_work, false, live_work)
+            };
+
+        // Keep `appbar` alive until Drop; suppress unused_mut warning if needed
+        let _ = &mut appbar;
+
+        Self {
+            anchor_hwnd,
+            appbar,
+            monitor_bounds,
+            edge,
+            thickness_px: t,
+            reserved_work_area,
+            spi_fallback_active,
+            spi_restore_work_area,
+        }
+    }
+
+    pub fn matches(&self, monitor_bounds: RectI, edge: AppBarEdge, thickness_px: i32) -> bool {
+        self.monitor_bounds == monitor_bounds
+            && self.edge == edge
+            && (self.thickness_px - thickness_px.max(1)).abs() <= 1
+    }
+
+    pub fn is_live_work_area_valid(&self) -> bool {
+        query_monitor_work_area(self.monitor_bounds).map_or(false, |live| {
+            work_area_satisfies_reservation(live, self.monitor_bounds, self.edge, self.thickness_px)
+        })
+    }
+
+    pub fn work_area(&self) -> RectI {
+        if let Some(live) = query_monitor_work_area(self.monitor_bounds) {
+            if work_area_satisfies_reservation(
+                live,
+                self.monitor_bounds,
+                self.edge,
+                self.thickness_px,
+            ) {
+                return live;
+            }
+        }
+        self.reserved_work_area
+    }
+
+    pub fn monitor_bounds(&self) -> RectI {
+        self.monitor_bounds
+    }
+}
+
+impl Drop for DockWorkAreaReservation {
+    fn drop(&mut self) {
+        self.appbar.take();
+        if !self.anchor_hwnd.0.is_null() {
+            unsafe {
+                SetWindowLongPtrW(self.anchor_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.anchor_hwnd);
+            }
+            self.anchor_hwnd = HWND::default();
+        }
+        if self.spi_fallback_active {
+            apply_spi_work_area(self.spi_restore_work_area);
+            remove_spi_workarea_backup(self.monitor_bounds);
+            self.spi_fallback_active = false;
+        }
     }
 }

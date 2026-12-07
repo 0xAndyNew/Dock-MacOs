@@ -513,3 +513,287 @@ fn native_tray_overflow_anchors_directly_above_dock_chevron_and_clamps_to_monito
     );
     assert_eq!(x_edge, 1920 - 240 - 8);
 }
+
+#[test]
+fn pinned_dock_reserve_height_and_work_area_computation_cover_all_edges_and_monitors() {
+    use macdock::platform::taskbar::{
+        compute_pinned_dock_reserve_dips, compute_target_work_area,
+        work_area_satisfies_reservation, AppBarEdge,
+    };
+    use macdock::platform::RectI;
+
+    // 1. Reservation height strictly exceeds pill_thickness + edge_margin (10 DIPs) for all icon sizes
+    for icon_size in [35.0_f32, 48.0, 72.0, 96.0] {
+        let padding = (icon_size * (9.0 / 48.0)).max(6.0);
+        let pill_thickness = icon_size + 2.0 * padding;
+        let reserved = compute_pinned_dock_reserve_dips(icon_size);
+        assert!(
+            reserved > pill_thickness + 10.0,
+            "reserved={} must exceed pill_thickness+10={} for icon_size={}",
+            reserved,
+            pill_thickness + 10.0,
+            icon_size
+        );
+    }
+
+    // 2. Work area calculation & satisfaction on primary and negative-Y secondary monitors
+    let mon1 = RectI::new(0, 0, 1920, 1080);
+    let mon2 = RectI::new(1920, -43, 3840, 1037);
+
+    let bot1 = compute_target_work_area(mon1, mon1, AppBarEdge::Bottom, 65);
+    assert_eq!(bot1, RectI::new(0, 0, 1920, 1015));
+    assert!(work_area_satisfies_reservation(bot1, mon1, AppBarEdge::Bottom, 65));
+    assert!(!work_area_satisfies_reservation(mon1, mon1, AppBarEdge::Bottom, 65));
+
+    let left1 = compute_target_work_area(mon1, mon1, AppBarEdge::Left, 82);
+    assert_eq!(left1, RectI::new(82, 0, 1920, 1080));
+    assert!(work_area_satisfies_reservation(left1, mon1, AppBarEdge::Left, 82));
+    assert!(!work_area_satisfies_reservation(mon1, mon1, AppBarEdge::Left, 82));
+
+    let right1 = compute_target_work_area(mon1, mon1, AppBarEdge::Right, 82);
+    assert_eq!(right1, RectI::new(0, 0, 1838, 1080));
+    assert!(work_area_satisfies_reservation(right1, mon1, AppBarEdge::Right, 82));
+    assert!(!work_area_satisfies_reservation(mon1, mon1, AppBarEdge::Right, 82));
+
+    let bot2 = compute_target_work_area(mon2, mon2, AppBarEdge::Bottom, 65);
+    assert_eq!(bot2, RectI::new(1920, -43, 3840, 972));
+    assert!(work_area_satisfies_reservation(bot2, mon2, AppBarEdge::Bottom, 65));
+
+    let left2 = compute_target_work_area(mon2, mon2, AppBarEdge::Left, 82);
+    assert_eq!(left2, RectI::new(2002, -43, 3840, 1037));
+    assert!(work_area_satisfies_reservation(left2, mon2, AppBarEdge::Left, 82));
+
+    let right2 = compute_target_work_area(mon2, mon2, AppBarEdge::Right, 82);
+    assert_eq!(right2, RectI::new(1920, -43, 3758, 1037));
+    assert!(work_area_satisfies_reservation(right2, mon2, AppBarEdge::Right, 82));
+}
+
+#[test]
+fn pinned_dock_window_clamping_handles_dwm_borders_frameless_snapped_and_secondary_monitors() {
+    use macdock::config::DockPosition;
+    use macdock::platform::window_tracker::{
+        compute_clamped_window_rect, should_clamp_window_for_pinned_dock,
+    };
+    use macdock::platform::RectI;
+
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+
+    let mon1 = RectI::new(0, 0, 1920, 1080);
+    let work1 = RectI::new(0, 0, 1920, 1015);
+
+    // 1. Maximized window with +-8px invisible DWM borders -> preserves borders cleanly
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(-8, -8, 1928, 1088),
+            RectI::new(0, 0, 1920, 1080),
+            mon1,
+            work1,
+            DockPosition::Bottom,
+            true,
+            true,
+        ),
+        Some(RectI::new(-8, -8, 1928, 1023))
+    );
+
+    // 2. Frameless maximized window (0px borders)
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(0, 0, 1920, 1080),
+            RectI::new(0, 0, 1920, 1080),
+            mon1,
+            work1,
+            DockPosition::Bottom,
+            true,
+            true,
+        ),
+        Some(RectI::new(0, 0, 1920, 1015))
+    );
+
+    // 3. Already-clean window -> None
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(0, 0, 1920, 1015),
+            RectI::new(0, 0, 1920, 1015),
+            mon1,
+            work1,
+            DockPosition::Bottom,
+            true,
+            true,
+        ),
+        None
+    );
+
+    // 4. Restored small window near bottom -> shifted upward without shrinking height
+    let small_whole = RectI::new(200, 700, 800, 1060);
+    assert_eq!(
+        compute_clamped_window_rect(
+            small_whole,
+            small_whole,
+            mon1,
+            work1,
+            DockPosition::Bottom,
+            false,
+            true,
+        ),
+        Some(RectI::new(200, 655, 800, 1015))
+    );
+
+    // 5. Tall snapped resizable window -> shrunk cleanly to work_area.bottom
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(0, 0, 960, 1080),
+            RectI::new(0, 0, 960, 1080),
+            mon1,
+            work1,
+            DockPosition::Bottom,
+            false,
+            true,
+        ),
+        Some(RectI::new(0, 0, 960, 1015))
+    );
+
+    // 6. Secondary monitor with negative Y coordinates does not affect monitor 1 windows
+    let mon2 = RectI::new(1920, -43, 3840, 1037);
+    let work2 = RectI::new(1920, -43, 3840, 972);
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(1920, -43, 3840, 1037),
+            RectI::new(1920, -43, 3840, 1037),
+            mon2,
+            work2,
+            DockPosition::Bottom,
+            true,
+            true,
+        ),
+        Some(RectI::new(1920, -43, 3840, 972))
+    );
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(0, 0, 1920, 1080),
+            RectI::new(0, 0, 1920, 1080),
+            mon2,
+            work2,
+            DockPosition::Bottom,
+            true,
+            true,
+        ),
+        None
+    );
+
+    // 7. Left and Right Dock edges
+    let work_left = RectI::new(82, 0, 1920, 1080);
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(0, 0, 1920, 1080),
+            RectI::new(0, 0, 1920, 1080),
+            mon1,
+            work_left,
+            DockPosition::Left,
+            true,
+            true,
+        ),
+        Some(RectI::new(82, 0, 1920, 1080))
+    );
+    let work_right = RectI::new(0, 0, 1838, 1080);
+    assert_eq!(
+        compute_clamped_window_rect(
+            RectI::new(0, 0, 1920, 1080),
+            RectI::new(0, 0, 1920, 1080),
+            mon1,
+            work_right,
+            DockPosition::Right,
+            true,
+            true,
+        ),
+        Some(RectI::new(0, 0, 1838, 1080))
+    );
+
+    // 8. Policy checks: Electron frameless maximized vs game vs topmost overlay vs snapped vs restored
+    assert!(should_clamp_window_for_pinned_dock(
+        mon1,
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_POPUP | WS_THICKFRAME,
+        0,
+        true,
+        false,
+        false,
+        false,
+    ));
+    assert!(!should_clamp_window_for_pinned_dock(
+        mon1,
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_POPUP,
+        0,
+        false,
+        false,
+        true,
+        true,
+    ));
+    assert!(!should_clamp_window_for_pinned_dock(
+        RectI::new(1400, 780, 1900, 1060),
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_CAPTION | WS_THICKFRAME,
+        WS_EX_TOPMOST,
+        false,
+        false,
+        true,
+        true,
+    ));
+    assert!(should_clamp_window_for_pinned_dock(
+        RectI::new(0, 0, 960, 1080),
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_CAPTION | WS_THICKFRAME,
+        0,
+        false,
+        false,
+        false,
+        false,
+    ));
+    assert!(should_clamp_window_for_pinned_dock(
+        small_whole,
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_CAPTION | WS_THICKFRAME,
+        0,
+        false,
+        false,
+        true,
+        false,
+    ));
+    assert!(!should_clamp_window_for_pinned_dock(
+        small_whole,
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_CAPTION | WS_THICKFRAME,
+        0,
+        false,
+        false,
+        false,
+        false,
+    ));
+    assert!(should_clamp_window_for_pinned_dock(
+        small_whole,
+        mon1,
+        work1,
+        DockPosition::Bottom,
+        WS_CAPTION | WS_THICKFRAME,
+        0,
+        false,
+        false,
+        false,
+        true,
+    ));
+}

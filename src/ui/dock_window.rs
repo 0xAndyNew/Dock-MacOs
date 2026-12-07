@@ -14,9 +14,10 @@ use crate::platform::system_info::{
     is_launch_at_startup_fast, optimize_existing_startup_async, set_launch_at_startup,
 };
 use crate::platform::taskbar::{
-    ensure_taskbar_hidden, hide_windows_taskbar, restore_windows_taskbar,
-    set_preserve_taskbar_on_exit, should_preserve_taskbar_during_session_end,
-    should_preserve_taskbar_on_exit, toggle_windows_taskbar, AppBarEdge, AppBarReservation,
+    compute_pinned_dock_reserve_dips, ensure_taskbar_hidden, hide_windows_taskbar,
+    restore_windows_taskbar, set_preserve_taskbar_on_exit,
+    should_preserve_taskbar_during_session_end, should_preserve_taskbar_on_exit,
+    toggle_windows_taskbar, AppBarEdge, DockWorkAreaReservation,
 };
 use crate::platform::tray_bridge::{
     activate_running_tray_app_by_path, activate_tray_item, force_quit_tray_item, invoke_tray_icon,
@@ -25,13 +26,13 @@ use crate::platform::tray_bridge::{
 };
 use crate::platform::window_tracker::{
     any_visible_window_on_monitor, any_window_overlaps_or_fullscreen,
-    clear_pending_winevent_coalesce, focus_app_windows, focus_window, force_quit_pids,
-    friendly_app_name, get_window_flight_rects, hide_app_windows,
+    clear_pending_winevent_coalesce, fit_windows_above_pinned_dock, focus_app_windows,
+    focus_window, force_quit_pids, friendly_app_name, get_window_flight_rects, hide_app_windows,
     is_any_fullscreen_game_foreground, is_fullscreen_game_on_monitor, is_group_foreground_live,
     is_window_minimized_live, is_window_valid_live, live_foreground_on_monitor,
     live_foreground_overlaps_rect, minimize_window, normalize_app_key, query_process_aumid,
-    quit_app_windows, set_dwm_transitions_disabled, show_app_windows, WinEventWatcher,
-    WM_MACDOCK_WINEVENT,
+    quit_app_windows, set_dwm_transitions_disabled, show_app_windows, PinnedWindowClampState,
+    WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
     allow_uipi_messages_for_window, can_launch_as_admin, copy_text_to_clipboard,
@@ -67,18 +68,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
     TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
 };
+use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WindowFromPoint, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SPI_SETWORKAREA,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+const WM_APPBAR_DOCK: u32 = 0x8000 + 205;
 
 const TIMER_FRAME: usize = 1;
 const TIMER_POLL: usize = 2;
@@ -139,7 +143,10 @@ pub struct DockApp {
     control_center: Box<ControlCenterPopup>,
     settings_win: Box<SettingsWindow>,
     zoom_animator: WindowZoomAnimator,
-    appbar_dock: Option<AppBarReservation>,
+    appbar_dock: Option<DockWorkAreaReservation>,
+    in_appbar_sync: bool,
+    pending_appbar_verify_at: Option<Instant>,
+    pinned_clamp_state: PinnedWindowClampState,
     _win_events: WinEventWatcher,
     _ole_drop: OleDropRegistration,
     drag_queue: DragEventQueue,
@@ -322,6 +329,9 @@ impl DockApp {
                 settings_win,
                 zoom_animator,
                 appbar_dock: None,
+                in_appbar_sync: false,
+                pending_appbar_verify_at: None,
+                pinned_clamp_state: PinnedWindowClampState::default(),
                 _win_events: win_events,
                 _ole_drop: ole_drop,
                 drag_queue,
@@ -354,7 +364,7 @@ impl DockApp {
             if app.state.config.hide_windows_taskbar {
                 hide_windows_taskbar();
             }
-            app.sync_dock_appbar();
+            app.sync_dock_appbar(true);
             app.sync_calmed_windows();
             app.reregister_spotlight_hotkey();
 
@@ -367,47 +377,66 @@ impl DockApp {
         }
     }
 
-    fn sync_dock_appbar(&mut self) {
-        self.appbar_dock = None;
+    fn sync_dock_appbar(&mut self, force_refit_all: bool) {
+        if self.in_appbar_sync {
+            return;
+        }
+        self.in_appbar_sync = true;
+        self.state.refresh_monitors();
+
         if self.state.config.auto_hide == AutoHideMode::Never
             && self.state.config.reserve_dock_work_area
         {
-            let mon = self.state.active_monitor();
+            let mon = self.state.active_monitor().clone();
             let scale = mon.scale_factor();
-            let thick = ((self.state.config.icon_size + 28.0) * scale).round() as i32;
-            let (edge, rect) = match self.state.config.position {
-                DockPosition::Bottom => (
-                    AppBarEdge::Bottom,
-                    RectI::new(
-                        mon.bounds.left,
-                        mon.bounds.bottom - thick,
-                        mon.bounds.right,
-                        mon.bounds.bottom,
-                    ),
-                ),
-                DockPosition::Left => (
-                    AppBarEdge::Left,
-                    RectI::new(
-                        mon.bounds.left,
-                        mon.bounds.top,
-                        mon.bounds.left + thick,
-                        mon.bounds.bottom,
-                    ),
-                ),
-                DockPosition::Right => (
-                    AppBarEdge::Right,
-                    RectI::new(
-                        mon.bounds.right - thick,
-                        mon.bounds.top,
-                        mon.bounds.right,
-                        mon.bounds.bottom,
-                    ),
-                ),
+            let thick = (compute_pinned_dock_reserve_dips(self.state.config.icon_size) * scale)
+                .round() as i32;
+            let edge = match self.state.config.position {
+                DockPosition::Bottom => AppBarEdge::Bottom,
+                DockPosition::Left => AppBarEdge::Left,
+                DockPosition::Right => AppBarEdge::Right,
             };
-            let mut bar = AppBarReservation::new(self.visual_hwnd, 0x8000 + 205);
-            let _ = bar.set_position(edge, rect);
-            self.appbar_dock = Some(bar);
+            let reuse = self.appbar_dock.as_ref().map_or(false, |bar| {
+                bar.matches(mon.bounds, edge, thick) && bar.is_live_work_area_valid()
+            });
+            if !reuse {
+                self.appbar_dock = None;
+                let bar = DockWorkAreaReservation::reserve(
+                    self.input_hwnd,
+                    WM_APPBAR_DOCK,
+                    mon.bounds,
+                    mon.work_area,
+                    edge,
+                    thick,
+                    self.state.config.hide_windows_taskbar,
+                );
+                self.appbar_dock = Some(bar);
+                self.pending_appbar_verify_at = Some(Instant::now() + Duration::from_millis(350));
+                self.state.refresh_monitors();
+            }
+            self.fit_windows_to_pinned_dock(force_refit_all);
+        } else {
+            self.appbar_dock = None;
+            self.pending_appbar_verify_at = None;
+            self.pinned_clamp_state.clear();
         }
+        self.in_appbar_sync = false;
+    }
+
+    fn fit_windows_to_pinned_dock(&mut self, force_all_overlapping: bool) {
+        let Some(bar) = self.appbar_dock.as_ref() else {
+            return;
+        };
+        let mon_bounds = bar.monitor_bounds();
+        let work_area = bar.work_area();
+        fit_windows_above_pinned_dock(
+            &self.state.windows,
+            mon_bounds,
+            work_area,
+            self.state.config.position,
+            force_all_overlapping,
+            &mut self.pinned_clamp_state,
+        );
     }
 
     fn relocate_dock_window(&mut self) {
@@ -434,7 +463,7 @@ impl DockApp {
         // Re-bind DWM HostBackdropBrush cleanly when moving monitors (crucial on dual-GPU PCs!)
         self.scene.refresh_backdrop();
         self.input_bounds = RectI::default(); // force input window reposition
-        self.sync_dock_appbar();
+        self.sync_dock_appbar(true);
         self.set_high_fps(true);
     }
 
@@ -1041,7 +1070,7 @@ impl DockApp {
             self.state.internal_drag = None;
             self.release_capture_if_owned();
             let _ = save_config(&self.state.config);
-            self.sync_dock_appbar();
+            self.sync_dock_appbar(true);
             return;
         }
 
@@ -1273,7 +1302,10 @@ impl DockApp {
 
     fn expected_visible_dock_screen_rect(&self) -> RectI {
         let mon = self.state.active_monitor();
-        let thick = ((self.state.config.icon_size + 28.0) * self.dpi_scale).round() as i32;
+        let thick = ((compute_pinned_dock_reserve_dips(self.state.config.icon_size) - 6.0)
+            .max(40.0)
+            * self.dpi_scale)
+            .round() as i32;
         if self.state.last_pill_screen_rect.width() > 20 {
             match self.state.config.position {
                 DockPosition::Bottom => RectI::new(
@@ -1351,6 +1383,9 @@ impl DockApp {
             let valid_hwnds: Vec<isize> = self.state.windows.iter().map(|w| w.hwnd).collect();
             self.zoom_animator.retain_snapshots(&valid_hwnds);
             self.sync_calmed_windows();
+            if self.appbar_dock.is_some() {
+                self.fit_windows_to_pinned_dock(false);
+            }
         }
 
         self.poll_active_drag_or_resize();
@@ -1468,6 +1503,12 @@ impl DockApp {
         self.evaluate_autohide_and_monitors();
 
         let now = Instant::now();
+        if let Some(verify_due) = self.pending_appbar_verify_at {
+            if now >= verify_due {
+                self.pending_appbar_verify_at = None;
+                self.sync_dock_appbar(false);
+            }
+        }
         if let Some(due) = self.delayed_refresh_at {
             if now >= due {
                 self.delayed_refresh_at = None;
@@ -1489,6 +1530,13 @@ impl DockApp {
                 self.zoom_animator.retain_snapshots(&valid_hwnds);
                 self.sync_calmed_windows();
                 self.tick_frame();
+            }
+            if let Some(bar) = self.appbar_dock.as_ref() {
+                if !bar.is_live_work_area_valid() {
+                    self.sync_dock_appbar(false);
+                } else {
+                    self.fit_windows_to_pinned_dock(false);
+                }
             }
         }
     }
@@ -2671,7 +2719,10 @@ impl DockApp {
                 }
                 UiCommand::SetAutoHide(mode) => {
                     self.state.config.auto_hide = mode;
-                    self.sync_dock_appbar();
+                    if mode == AutoHideMode::Never {
+                        self.state.config.reserve_dock_work_area = true;
+                    }
+                    self.sync_dock_appbar(true);
                     save_needed = true;
                 }
                 UiCommand::SetPosition(pos) => {
@@ -2699,7 +2750,7 @@ impl DockApp {
                 }
                 UiCommand::SetIconSize(sz) => {
                     self.state.config.icon_size = sz.clamp(32.0, 96.0);
-                    self.sync_dock_appbar();
+                    self.sync_dock_appbar(true);
                     save_needed = true;
                 }
                 UiCommand::SetMagnificationScale(sc) => {
@@ -2713,12 +2764,13 @@ impl DockApp {
                 UiCommand::ToggleHideTaskbar => {
                     let hidden = toggle_windows_taskbar();
                     self.state.config.hide_windows_taskbar = hidden;
+                    self.sync_dock_appbar(true);
                     save_needed = true;
                 }
                 UiCommand::ToggleReserveWorkArea => {
                     self.state.config.reserve_dock_work_area =
                         !self.state.config.reserve_dock_work_area;
-                    self.sync_dock_appbar();
+                    self.sync_dock_appbar(true);
                     save_needed = true;
                 }
                 UiCommand::ToggleSquircleIcons => {
@@ -3537,9 +3589,15 @@ unsafe extern "system" fn dock_wnd_proc(
             if app.state.config.hide_windows_taskbar {
                 hide_windows_taskbar();
             }
-            app.sync_dock_appbar();
+            app.sync_dock_appbar(true);
             app.scene.refresh_backdrop();
             app.set_high_fps(true);
+            return LRESULT(0);
+        }
+        if msg == WM_APPBAR_DOCK {
+            if wparam.0 == ABN_POSCHANGED as usize {
+                app.sync_dock_appbar(false);
+            }
             return LRESULT(0);
         }
         match msg {
@@ -3642,6 +3700,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 if wparam.0 as i32 == HOTKEY_TOGGLE_TASKBAR {
                     let hidden = toggle_windows_taskbar();
                     app.state.config.hide_windows_taskbar = hidden;
+                    app.sync_dock_appbar(true);
                     return LRESULT(0);
                 } else if wparam.0 as i32 == HOTKEY_SPOTLIGHT {
                     if !is_any_fullscreen_game_foreground(&app.state.monitors) {
@@ -3656,6 +3715,14 @@ unsafe extern "system" fn dock_wnd_proc(
                 return LRESULT(0);
             }
             WM_SETTINGCHANGE => {
+                if wparam.0 == SPI_SETWORKAREA.0 as usize && !app.in_appbar_sync {
+                    if let Some(bar) = app.appbar_dock.as_ref() {
+                        if !bar.is_live_work_area_valid() {
+                            app.pending_appbar_verify_at =
+                                Some(Instant::now() + Duration::from_millis(120));
+                        }
+                    }
+                }
                 app.state.refresh_theme();
                 app.scene.refresh_backdrop();
                 app.set_high_fps(true);

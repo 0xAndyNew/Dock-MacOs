@@ -711,7 +711,7 @@ impl SettingsWindow {
                     let sys_toggles = [
                         (SettingCtrl::SystemTrayToggle, "Hiện khay ứng dụng chạy nền (^ Tray)", self.cfg.show_system_tray),
                         (SettingCtrl::HideTaskbarToggle, "Ẩn Windows Taskbar (Win Taskbar)", self.cfg.hide_windows_taskbar),
-                        (SettingCtrl::ReserveWorkAreaToggle, "Reserve Screen Space When Pinned", self.cfg.reserve_dock_work_area),
+                        (SettingCtrl::ReserveWorkAreaToggle, "Chừa khoảng trống khi ghim Dock (không che app)", self.cfg.reserve_dock_work_area),
                         (SettingCtrl::StartupToggle, "Launch MacDock at Startup", self.cfg.launch_at_startup),
                     ];
                     for (ctrl, label, val) in sys_toggles {
@@ -861,6 +861,7 @@ impl SettingsWindow {
                     }
                     SettingCtrl::HideNever => {
                         self.cfg.auto_hide = AutoHideMode::Never;
+                        self.cfg.reserve_dock_work_area = true;
                         self.emit(UiCommand::SetAutoHide(AutoHideMode::Never));
                     }
                     SettingCtrl::MultiFollow => {

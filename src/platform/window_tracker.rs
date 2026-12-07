@@ -1,9 +1,11 @@
 use super::monitors::MonitorInfo;
 use super::{from_wide_slice, to_wide, RectI};
-use std::collections::HashMap;
+use crate::config::DockPosition;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -18,7 +20,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow,
 };
@@ -28,16 +30,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HWND_TOP, OBJID_WINDOW, SC_MINIMIZE, SC_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetLastActivePopup, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SendNotifyMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, SwitchToThisWindow, ASFW_ANY, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE,
+    GW_OWNER, HWND_TOP, OBJID_WINDOW, SC_MINIMIZE, SC_RESTORE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_CLOSE, WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone)]
@@ -720,14 +725,14 @@ pub fn is_borderless_fullscreen_window(
         && rect.top <= monitor_bounds.top + 2
         && rect.right >= monitor_bounds.right - 2
         && rect.bottom >= monitor_bounds.bottom - 2;
-    if !covers_monitor {
+    if !covers_monitor || is_zoomed {
         return false;
     }
     const WS_CAPTION_MASK: u32 = 0x00C0_0000;
     const WS_THICKFRAME_MASK: u32 = 0x0004_0000;
     let has_standard_chrome =
         (style & WS_CAPTION_MASK) == WS_CAPTION_MASK && (style & WS_THICKFRAME_MASK) != 0;
-    !has_standard_chrome || (quns_busy && !is_zoomed)
+    !has_standard_chrome || quns_busy
 }
 
 /// Returns `true` when an exclusive Direct3D fullscreen or borderless-fullscreen game/app
@@ -879,6 +884,357 @@ pub fn any_window_overlaps_or_fullscreen(
         }
     }
     false
+}
+
+fn work_area_has_reserved_strip(
+    monitor_bounds: RectI,
+    work_area: RectI,
+    edge: DockPosition,
+) -> bool {
+    match edge {
+        DockPosition::Bottom => monitor_bounds.bottom - work_area.bottom > 4,
+        DockPosition::Left => work_area.left - monitor_bounds.left > 4,
+        DockPosition::Right => monitor_bounds.right - work_area.right > 4,
+    }
+}
+
+fn rect_encroaches_reserved_strip(
+    ext_rect: RectI,
+    work_area: RectI,
+    edge: DockPosition,
+) -> bool {
+    const TOL: i32 = 2;
+    match edge {
+        DockPosition::Bottom => ext_rect.bottom > work_area.bottom + TOL,
+        DockPosition::Left => ext_rect.left < work_area.left - TOL,
+        DockPosition::Right => ext_rect.right > work_area.right + TOL,
+    }
+}
+
+/// Computes a clamped outer window rect (`whole_rect`) so `ext_rect` does not encroach
+/// into the pinned Dock's reserved strip along `edge`, preserving invisible DWM borders.
+pub fn compute_clamped_window_rect(
+    whole_rect: RectI,
+    ext_rect: RectI,
+    monitor_bounds: RectI,
+    work_area: RectI,
+    edge: DockPosition,
+    is_zoomed: bool,
+    is_resizable: bool,
+) -> Option<RectI> {
+    if ext_rect.width() <= 0
+        || ext_rect.height() <= 0
+        || work_area.width() <= 0
+        || work_area.height() <= 0
+    {
+        return None;
+    }
+
+    let cx = (ext_rect.left + ext_rect.right) / 2;
+    let cy = (ext_rect.top + ext_rect.bottom) / 2;
+    if !monitor_bounds.contains(cx, cy) {
+        return None;
+    }
+
+    if !work_area_has_reserved_strip(monitor_bounds, work_area, edge)
+        || !rect_encroaches_reserved_strip(ext_rect, work_area, edge)
+    {
+        return None;
+    }
+
+    let pad_l = (ext_rect.left - whole_rect.left).clamp(0, 32);
+    let pad_t = (ext_rect.top - whole_rect.top).clamp(0, 32);
+    let pad_r = (whole_rect.right - ext_rect.right).clamp(0, 32);
+    let pad_b = (whole_rect.bottom - ext_rect.bottom).clamp(0, 32);
+
+    let mut new_ext = ext_rect;
+    if is_zoomed {
+        new_ext.left = new_ext.left.max(work_area.left);
+        new_ext.top = new_ext.top.max(work_area.top);
+        new_ext.right = new_ext.right.min(work_area.right);
+        new_ext.bottom = new_ext.bottom.min(work_area.bottom);
+        if new_ext.width() < 200 || new_ext.height() < 120 {
+            return None;
+        }
+    } else {
+        match edge {
+            DockPosition::Bottom => {
+                let overflow = new_ext.bottom - work_area.bottom;
+                if overflow > 0 {
+                    let max_shift_up = (new_ext.top - work_area.top).max(0);
+                    let shift = overflow.min(max_shift_up);
+                    new_ext.top -= shift;
+                    new_ext.bottom -= shift;
+                    if new_ext.bottom > work_area.bottom && is_resizable {
+                        new_ext.bottom = work_area.bottom.max(new_ext.top + 120);
+                    }
+                }
+            }
+            DockPosition::Left => {
+                let overflow = work_area.left - new_ext.left;
+                if overflow > 0 {
+                    let max_shift_right = (work_area.right - new_ext.right).max(0);
+                    let shift = overflow.min(max_shift_right);
+                    new_ext.left += shift;
+                    new_ext.right += shift;
+                    if new_ext.left < work_area.left && is_resizable {
+                        new_ext.left = work_area.left.min(new_ext.right - 200);
+                    }
+                }
+            }
+            DockPosition::Right => {
+                let overflow = new_ext.right - work_area.right;
+                if overflow > 0 {
+                    let max_shift_left = (new_ext.left - work_area.left).max(0);
+                    let shift = overflow.min(max_shift_left);
+                    new_ext.left -= shift;
+                    new_ext.right -= shift;
+                    if new_ext.right > work_area.right && is_resizable {
+                        new_ext.right = work_area.right.max(new_ext.left + 200);
+                    }
+                }
+            }
+        }
+    }
+
+    let new_whole = RectI::new(
+        new_ext.left - pad_l,
+        new_ext.top - pad_t,
+        new_ext.right + pad_r,
+        new_ext.bottom + pad_b,
+    );
+    if new_whole == whole_rect {
+        None
+    } else {
+        Some(new_whole)
+    }
+}
+
+/// Decides whether a visible window encroaching on the pinned Dock reservation should be
+/// clamped to `work_area` (leaving fullscreen games & floating topmost overlays untouched).
+#[allow(clippy::too_many_arguments)]
+pub fn should_clamp_window_for_pinned_dock(
+    ext_rect: RectI,
+    monitor_bounds: RectI,
+    work_area: RectI,
+    edge: DockPosition,
+    style: u32,
+    ex_style: u32,
+    is_zoomed: bool,
+    quns_busy: bool,
+    is_newly_seen: bool,
+    force_all_overlapping: bool,
+) -> bool {
+    if ext_rect.width() <= 0 || ext_rect.height() <= 0 {
+        return false;
+    }
+    if is_borderless_fullscreen_window(ext_rect, monitor_bounds, style, is_zoomed, quns_busy) {
+        return false;
+    }
+    if !is_zoomed && (ex_style & WS_EX_TOPMOST.0) != 0 {
+        return false;
+    }
+    let cx = (ext_rect.left + ext_rect.right) / 2;
+    let cy = (ext_rect.top + ext_rect.bottom) / 2;
+    if !monitor_bounds.contains(cx, cy) {
+        return false;
+    }
+    if !work_area_has_reserved_strip(monitor_bounds, work_area, edge)
+        || !rect_encroaches_reserved_strip(ext_rect, work_area, edge)
+    {
+        return false;
+    }
+    if force_all_overlapping || is_zoomed || is_newly_seen {
+        return true;
+    }
+    match edge {
+        DockPosition::Bottom => {
+            ext_rect.top <= work_area.top + 28
+                && ext_rect.height() >= (monitor_bounds.height() * 3) / 4
+        }
+        DockPosition::Left | DockPosition::Right => {
+            (ext_rect.top <= work_area.top + 28
+                && ext_rect.height() >= (monitor_bounds.height() * 3) / 4)
+                || ext_rect.width() >= (monitor_bounds.width() * 3) / 4
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ClampedWindowRecord {
+    last_work_area: RectI,
+    last_attempted_ext: RectI,
+    attempts: u8,
+    last_attempt: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct PinnedWindowClampState {
+    seen_hwnds: HashSet<isize>,
+    records: HashMap<isize, ClampedWindowRecord>,
+}
+
+impl PinnedWindowClampState {
+    pub fn clear(&mut self) {
+        self.seen_hwnds.clear();
+        self.records.clear();
+    }
+}
+
+/// Ensures maximized, snapped, newly opened, and (on `force_all_overlapping`) existing
+/// windows on `monitor_bounds` stay cleanly inside `work_area` above/beside the pinned Dock.
+pub fn fit_windows_above_pinned_dock(
+    windows: &[TrackedWindow],
+    monitor_bounds: RectI,
+    work_area: RectI,
+    edge: DockPosition,
+    force_all_overlapping: bool,
+    clamp_state: &mut PinnedWindowClampState,
+) {
+    if !work_area_has_reserved_strip(monitor_bounds, work_area, edge) {
+        return;
+    }
+    unsafe {
+        if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 {
+            return;
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gti).is_ok() && (gti.flags.0 & GUI_INMOVESIZE.0) != 0 {
+            return;
+        }
+    }
+    if is_fullscreen_game_on_monitor(monitor_bounds) {
+        return;
+    }
+
+    let live_set: HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
+    clamp_state.seen_hwnds.retain(|h| live_set.contains(h));
+    clamp_state.records.retain(|h, _| live_set.contains(h));
+
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let quns_busy = unsafe { SHQueryUserNotificationState().ok() } == Some(QUNS_BUSY);
+
+    for w in windows {
+        if w.is_minimized || w.hwnd == 0 {
+            continue;
+        }
+        let hwnd = HWND(w.hwnd as *mut _);
+        unsafe {
+            if !IsWindow(hwnd).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || is_window_cloaked(hwnd)
+                || IsHungAppWindow(hwnd).as_bool()
+            {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == own_pid {
+                continue;
+            }
+            let cls = get_window_class(hwnd);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "Shell_InputSwitchTopLevelWindow"
+                    | "XamlExplorerHostIslandWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+            ) {
+                continue;
+            }
+
+            let Some((whole_rect, ext_rect)) = get_window_flight_rects(w.hwnd) else {
+                continue;
+            };
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let is_zoomed = IsZoomed(hwnd).as_bool();
+            let is_resizable = (style & WS_THICKFRAME.0) != 0;
+
+            let is_newly_seen = clamp_state.seen_hwnds.insert(w.hwnd);
+            if !should_clamp_window_for_pinned_dock(
+                ext_rect,
+                monitor_bounds,
+                work_area,
+                edge,
+                style,
+                ex_style,
+                is_zoomed,
+                quns_busy,
+                is_newly_seen,
+                force_all_overlapping,
+            ) {
+                continue;
+            }
+
+            let prev_attempts = if let Some(rec) = clamp_state.records.get(&w.hwnd) {
+                if rec.last_work_area != work_area || rec.last_attempted_ext != ext_rect {
+                    0
+                } else if rec.attempts >= 2
+                    || rec.last_attempt.elapsed() < Duration::from_millis(160)
+                {
+                    continue;
+                } else {
+                    rec.attempts
+                }
+            } else {
+                0
+            };
+
+            let Some(new_whole) = compute_clamped_window_rect(
+                whole_rect,
+                ext_rect,
+                monitor_bounds,
+                work_area,
+                edge,
+                is_zoomed,
+                is_resizable,
+            ) else {
+                continue;
+            };
+
+            if prev_attempts == 1 && is_zoomed {
+                let _ = SendNotifyMessageW(
+                    hwnd,
+                    WM_SETTINGCHANGE,
+                    WPARAM(SPI_SETWORKAREA.0 as usize),
+                    LPARAM(0),
+                );
+            }
+
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                new_whole.left,
+                new_whole.top,
+                new_whole.width().max(1),
+                new_whole.height().max(1),
+                SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_FRAMECHANGED
+                    | SWP_ASYNCWINDOWPOS,
+            );
+
+            clamp_state.records.insert(
+                w.hwnd,
+                ClampedWindowRecord {
+                    last_work_area: work_area,
+                    last_attempted_ext: ext_rect,
+                    attempts: prev_attempts + 1,
+                    last_attempt: Instant::now(),
+                },
+            );
+        }
+    }
 }
 
 /// Exact Muelle `group_is_foreground`: checks the LIVE native Win32 foreground state,

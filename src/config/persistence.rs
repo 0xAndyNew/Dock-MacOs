@@ -40,6 +40,11 @@ pub fn load_config_from(path: &Path) -> DockConfig {
                     cfg.macos_squircle_icons = false;
                     let _ = save_config_to(path, &cfg);
                 }
+                if cfg.config_version < 8 {
+                    cfg.config_version = 8;
+                    cfg.reserve_dock_work_area = true;
+                    let _ = save_config_to(path, &cfg);
+                }
                 cfg.clamp_values();
 
                 // Self-heal any pinned shortcuts whose Desktop `.lnk` was deleted/moved or whose

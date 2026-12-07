@@ -221,3 +221,28 @@ fn pinned_path_healing_and_token_matching() {
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn v7_config_migrates_to_v8_with_reserve_dock_work_area_enabled() {
+    let tmp_dir = std::env::temp_dir().join("macdock_v7_to_v8_migration_test");
+    let cfg_path = tmp_dir.join("config.toml");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp config dir");
+
+    let v7_toml = r#"
+config_version = 7
+auto_hide = "never"
+reserve_dock_work_area = false
+"#;
+    std::fs::write(&cfg_path, v7_toml).expect("write v7 config");
+
+    let loaded = load_config_from(&cfg_path);
+    assert_eq!(loaded.config_version, 8);
+    assert!(loaded.reserve_dock_work_area);
+
+    let persisted = std::fs::read_to_string(&cfg_path).expect("read migrated config");
+    assert!(persisted.contains("config_version = 8"));
+    assert!(persisted.contains("reserve_dock_work_area = true"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
