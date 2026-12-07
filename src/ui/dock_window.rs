@@ -14,7 +14,7 @@ use crate::platform::system_info::{
     is_launch_at_startup_fast, optimize_existing_startup_async, set_launch_at_startup,
 };
 use crate::platform::taskbar::{
-    compute_pinned_dock_reserve_dips, ensure_taskbar_hidden, hide_windows_taskbar,
+    compute_pinned_dock_reserve_px, ensure_taskbar_hidden, hide_windows_taskbar,
     restore_windows_taskbar, set_preserve_taskbar_on_exit,
     should_preserve_taskbar_during_session_end, should_preserve_taskbar_on_exit,
     toggle_windows_taskbar, AppBarEdge, DockWorkAreaReservation,
@@ -389,13 +389,13 @@ impl DockApp {
         {
             let mon = self.state.active_monitor().clone();
             let scale = mon.scale_factor();
-            let thick = (compute_pinned_dock_reserve_dips(self.state.config.icon_size) * scale)
-                .round() as i32;
-            let edge = match self.state.config.position {
-                DockPosition::Bottom => AppBarEdge::Bottom,
-                DockPosition::Left => AppBarEdge::Left,
-                DockPosition::Right => AppBarEdge::Right,
+            let (edge, max_len_dips) = match self.state.config.position {
+                DockPosition::Bottom => (AppBarEdge::Bottom, mon.bounds.width() as f32 / scale),
+                DockPosition::Left => (AppBarEdge::Left, mon.bounds.height() as f32 / scale),
+                DockPosition::Right => (AppBarEdge::Right, mon.bounds.height() as f32 / scale),
             };
+            let effective_icon_size = self.state.effective_icon_size(max_len_dips);
+            let thick = compute_pinned_dock_reserve_px(effective_icon_size, edge, scale);
             let reuse = self.appbar_dock.as_ref().map_or(false, |bar| {
                 bar.matches(mon.bounds, edge, thick) && bar.is_live_work_area_valid()
             });
@@ -506,15 +506,20 @@ impl DockApp {
                     * self.state.hover_blend.value)
                     + 4.0
             } else {
-                2.0
+                0.0
             };
             let halo = 5.0_f32;
             match pos {
                 DockPosition::Bottom => RectI::new(
                     (self.win_bounds.left + ((pill.left - halo) * scale).floor() as i32)
                         .max(mon.bounds.left),
-                    (self.win_bounds.top + ((pill.top - max_rise) * scale).floor() as i32)
-                        .max(mon.bounds.top),
+                    if max_rise > 0.0 {
+                        (self.win_bounds.top + ((pill.top - max_rise) * scale).floor() as i32)
+                            .max(mon.bounds.top)
+                    } else {
+                        (self.win_bounds.top + (pill.top * scale).round() as i32)
+                            .max(mon.bounds.top)
+                    },
                     (self.win_bounds.left + ((pill.right + halo) * scale).ceil() as i32)
                         .min(mon.bounds.right),
                     mon.bounds.bottom,
@@ -523,14 +528,26 @@ impl DockApp {
                     mon.bounds.left,
                     (self.win_bounds.top + ((pill.top - halo) * scale).floor() as i32)
                         .max(mon.bounds.top),
-                    (self.win_bounds.left + ((pill.right + max_rise) * scale).ceil() as i32)
-                        .min(mon.bounds.right),
+                    if max_rise > 0.0 {
+                        (self.win_bounds.left + ((pill.right + max_rise) * scale).ceil() as i32)
+                            .min(mon.bounds.right)
+                    } else {
+                        (self.win_bounds.left
+                            + (pill.left * scale).round() as i32
+                            + ((pill.right - pill.left) * scale).round() as i32)
+                            .min(mon.bounds.right)
+                    },
                     (self.win_bounds.top + ((pill.bottom + halo) * scale).ceil() as i32)
                         .min(mon.bounds.bottom),
                 ),
                 DockPosition::Right => RectI::new(
-                    (self.win_bounds.left + ((pill.left - max_rise) * scale).floor() as i32)
-                        .max(mon.bounds.left),
+                    if max_rise > 0.0 {
+                        (self.win_bounds.left + ((pill.left - max_rise) * scale).floor() as i32)
+                            .max(mon.bounds.left)
+                    } else {
+                        (self.win_bounds.left + (pill.left * scale).round() as i32)
+                            .max(mon.bounds.left)
+                    },
                     (self.win_bounds.top + ((pill.top - halo) * scale).floor() as i32)
                         .max(mon.bounds.top),
                     mon.bounds.right,
@@ -540,11 +557,12 @@ impl DockApp {
             }
         };
 
+        let tol = if self.state.mouse_over_dock { 2 } else { 1 };
         let changed = self.input_hwnd_hidden
-            || (desired.left - self.input_bounds.left).abs() >= 2
-            || (desired.top - self.input_bounds.top).abs() >= 2
-            || (desired.right - self.input_bounds.right).abs() >= 2
-            || (desired.bottom - self.input_bounds.bottom).abs() >= 2;
+            || (desired.left - self.input_bounds.left).abs() >= tol
+            || (desired.top - self.input_bounds.top).abs() >= tol
+            || (desired.right - self.input_bounds.right).abs() >= tol
+            || (desired.bottom - self.input_bounds.bottom).abs() >= tol;
 
         if changed {
             self.input_bounds = desired;
@@ -1302,10 +1320,14 @@ impl DockApp {
 
     fn expected_visible_dock_screen_rect(&self) -> RectI {
         let mon = self.state.active_monitor();
-        let thick = ((compute_pinned_dock_reserve_dips(self.state.config.icon_size) - 6.0)
-            .max(40.0)
-            * self.dpi_scale)
-            .round() as i32;
+        let (edge, max_len_dips) = match self.state.config.position {
+            DockPosition::Bottom => (AppBarEdge::Bottom, self.win_w_dips),
+            DockPosition::Left => (AppBarEdge::Left, self.win_h_dips),
+            DockPosition::Right => (AppBarEdge::Right, self.win_h_dips),
+        };
+        let effective_icon_size = self.state.effective_icon_size(max_len_dips);
+        let thick = compute_pinned_dock_reserve_px(effective_icon_size, edge, self.dpi_scale)
+            .max((40.0 * self.dpi_scale).round() as i32);
         if self.state.last_pill_screen_rect.width() > 20 {
             match self.state.config.position {
                 DockPosition::Bottom => RectI::new(
@@ -1532,8 +1554,23 @@ impl DockApp {
                 self.tick_frame();
             }
             if let Some(bar) = self.appbar_dock.as_ref() {
-                if !bar.is_live_work_area_valid() {
-                    self.sync_dock_appbar(false);
+                let mon = self.state.active_monitor();
+                let scale = mon.scale_factor();
+                let (edge, max_len_dips) = match self.state.config.position {
+                    DockPosition::Bottom => (AppBarEdge::Bottom, mon.bounds.width() as f32 / scale),
+                    DockPosition::Left => (AppBarEdge::Left, mon.bounds.height() as f32 / scale),
+                    DockPosition::Right => (AppBarEdge::Right, mon.bounds.height() as f32 / scale),
+                };
+                let desired_thick = compute_pinned_dock_reserve_px(
+                    self.state.effective_icon_size(max_len_dips),
+                    edge,
+                    scale,
+                );
+                let size_changed = self.state.resize_drag.is_none()
+                    && self.state.external_drag.is_none()
+                    && !bar.matches(mon.bounds, edge, desired_thick);
+                if !bar.is_live_work_area_valid() || size_changed {
+                    self.sync_dock_appbar(size_changed);
                 } else {
                     self.fit_windows_to_pinned_dock(false);
                 }

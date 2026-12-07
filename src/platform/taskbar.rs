@@ -379,15 +379,38 @@ impl Drop for AppBarReservation {
     }
 }
 
-/// Computes the exact screen-edge space (in DIPs) needed by a pinned Dock so maximized
-/// and snapped windows sit cleanly above/beside the glass pill and its outer rim.
+/// Computes the exact screen-edge space (in DIPs) occupied by a pinned Dock
+/// (glass pill thickness + screen-edge margin) so maximized and snapped windows
+/// sit flush against the Dock edge with zero gap, just like the Windows Taskbar.
 pub fn compute_pinned_dock_reserve_dips(icon_size: f32) -> f32 {
-    let base = icon_size.clamp(32.0, 96.0);
+    let base = icon_size.clamp(20.0, 96.0);
     let padding = (base * (9.0 / 48.0)).max(6.0);
     let pill_thickness = base + 2.0 * padding;
     let edge_margin = 10.0_f32;
-    let rim_clearance = 6.0_f32;
-    (pill_thickness + edge_margin + rim_clearance).ceil()
+    pill_thickness + edge_margin
+}
+
+/// Computes the exact screen-pixel work-area reservation that aligns pixel-for-pixel
+/// with the rendered Dock glass pill edge (`MuelleScene::apply_frame`) across all DPI scales.
+pub fn compute_pinned_dock_reserve_px(icon_size: f32, edge: AppBarEdge, scale: f32) -> i32 {
+    let scale = scale.max(1.0);
+    let base = icon_size.clamp(20.0, 96.0);
+    let padding = (base * (9.0 / 48.0)).max(6.0);
+    let pill_thickness = base + 2.0 * padding;
+    let edge_margin = 10.0_f32;
+    match edge {
+        AppBarEdge::Bottom | AppBarEdge::Right => {
+            let cross_px = (280.0 * scale).round();
+            let inner_dips = (cross_px / scale) - edge_margin - pill_thickness;
+            let inner_px = (inner_dips * scale).round();
+            (cross_px - inner_px).round().max(1.0) as i32
+        }
+        AppBarEdge::Left | AppBarEdge::Top => {
+            let margin_px = (edge_margin * scale).round();
+            let pill_px = (pill_thickness * scale).round();
+            (margin_px + pill_px).round().max(1.0) as i32
+        }
+    }
 }
 
 /// Carves `thickness_px` from `edge` of `base_work_area`, clamped inside `monitor_bounds`
@@ -689,7 +712,7 @@ impl DockWorkAreaReservation {
     pub fn matches(&self, monitor_bounds: RectI, edge: AppBarEdge, thickness_px: i32) -> bool {
         self.monitor_bounds == monitor_bounds
             && self.edge == edge
-            && (self.thickness_px - thickness_px.max(1)).abs() <= 1
+            && self.thickness_px == thickness_px.max(1)
     }
 
     pub fn is_live_work_area_valid(&self) -> bool {

@@ -91,6 +91,43 @@ fn falloff_integral(u: f32) -> f32 {
     (d - d * d * d + d * d * d * d * 0.5).copysign(u)
 }
 
+/// Computes the effective resting base icon size (after crowding auto-shrink)
+/// used by both the layout engine and pinned-Dock work-area reservation.
+pub fn compute_effective_base_size(
+    specs: &[SlotSpec],
+    requested_base_size: f32,
+    max_available_length: f32,
+) -> f32 {
+    let gap_ratio = 12.0_f32 / 48.0;
+    let pad_ratio = 9.0_f32 / 48.0;
+    let sep_margin_ratio = 7.0_f32 / 48.0;
+    let sep_line_w = 1.0_f32;
+
+    let safe_max_len = (max_available_length - 28.0).max(120.0);
+    let mut icon_count = 0.0_f32;
+    let mut sep_count = 0.0_f32;
+    for s in specs {
+        match s.kind {
+            SlotKind::Icon | SlotKind::DragGap => icon_count += s.presence,
+            SlotKind::Separator => sep_count += s.presence,
+        }
+    }
+    let total_items = (icon_count + sep_count).max(1.0);
+    // Resting length = icon_count * base + sep_count * (1 + 2*sep_margin_ratio*base) + (total_items - 1) * gap_ratio * base + 2 * pad_ratio * base
+    let base_coeff = icon_count
+        + sep_count * (2.0 * sep_margin_ratio)
+        + (total_items - 1.0).max(0.0) * gap_ratio
+        + 2.0 * pad_ratio;
+    let fixed_px = sep_count * sep_line_w;
+
+    if base_coeff > 0.0 {
+        let max_fit = ((safe_max_len - fixed_px) / base_coeff).max(20.0);
+        requested_base_size.min(max_fit)
+    } else {
+        requested_base_size
+    }
+}
+
 /// Computes Muelle's exact elastic-band macOS Dock layout with closed-form integral positioning.
 pub fn compute_dock_layout(
     specs: &[SlotSpec],
@@ -111,28 +148,8 @@ pub fn compute_dock_layout(
 
     // 1. Auto-shrink base icon size if crowded so the resting + expanded Dock never overflows the monitor
     let safe_max_len = (max_available_length - 28.0).max(120.0);
-    let mut icon_count = 0.0_f32;
-    let mut sep_count = 0.0_f32;
-    for s in specs {
-        match s.kind {
-            SlotKind::Icon | SlotKind::DragGap => icon_count += s.presence,
-            SlotKind::Separator => sep_count += s.presence,
-        }
-    }
-    let total_items = (icon_count + sep_count).max(1.0);
-    // Resting length = icon_count * base + sep_count * (1 + 2*sep_margin_ratio*base) + (total_items - 1) * gap_ratio * base + 2 * pad_ratio * base
-    let base_coeff = icon_count
-        + sep_count * (2.0 * sep_margin_ratio)
-        + (total_items - 1.0).max(0.0) * gap_ratio
-        + 2.0 * pad_ratio;
-    let fixed_px = sep_count * sep_line_w;
-
-    let effective_base_size = if base_coeff > 0.0 {
-        let max_fit = ((safe_max_len - fixed_px) / base_coeff).max(20.0);
-        requested_base_size.min(max_fit)
-    } else {
-        requested_base_size
-    };
+    let effective_base_size =
+        compute_effective_base_size(specs, requested_base_size, max_available_length);
 
     let gap = (effective_base_size * gap_ratio).max(5.0);
     let padding = (effective_base_size * pad_ratio).max(6.0);

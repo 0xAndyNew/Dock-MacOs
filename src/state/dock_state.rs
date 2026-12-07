@@ -1,6 +1,8 @@
 use crate::config::{AutoHideMode, DockConfig, PinnedApp, PinnedFolder, ThemeMode};
 use crate::physics::animations::{BounceAnimation, PoofEffect};
-use crate::physics::magnification::{compute_dock_layout, DockLayoutResult, SlotSpec};
+use crate::physics::magnification::{
+    compute_dock_layout, compute_effective_base_size, DockLayoutResult, SlotSpec,
+};
 use crate::physics::spring::Spring;
 use crate::platform::icon_extractor::{IconCache, IconImage};
 use crate::platform::monitors::{enumerate_monitors, MonitorInfo};
@@ -729,6 +731,19 @@ impl DockState {
         self.layout = Some(layout);
 
         animating || self.mouse_over_dock || self.internal_drag.is_some() || self.external_drag.is_some()
+    }
+
+    pub fn effective_icon_size(&self, max_length_dips: f32) -> f32 {
+        let specs: Vec<SlotSpec> = self
+            .slots
+            .iter()
+            .filter_map(|item| match item {
+                DockSlotItem::Separator { .. } => Some(SlotSpec::separator()),
+                DockSlotItem::ExternalDragGap => None,
+                _ => Some(SlotSpec::icon(1.0, 0.0)),
+            })
+            .collect();
+        compute_effective_base_size(&specs, self.config.icon_size, max_length_dips)
     }
 
     pub fn should_auto_hide_check(&self) -> bool {

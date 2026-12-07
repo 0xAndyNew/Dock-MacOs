@@ -517,23 +517,73 @@ fn native_tray_overflow_anchors_directly_above_dock_chevron_and_clamps_to_monito
 #[test]
 fn pinned_dock_reserve_height_and_work_area_computation_cover_all_edges_and_monitors() {
     use macdock::platform::taskbar::{
-        compute_pinned_dock_reserve_dips, compute_target_work_area,
+        compute_pinned_dock_reserve_dips, compute_pinned_dock_reserve_px, compute_target_work_area,
         work_area_satisfies_reservation, AppBarEdge,
     };
     use macdock::platform::RectI;
 
-    // 1. Reservation height strictly exceeds pill_thickness + edge_margin (10 DIPs) for all icon sizes
-    for icon_size in [35.0_f32, 48.0, 72.0, 96.0] {
+    // 1. Reservation height sits flush against pill_thickness + edge_margin (10 DIPs) with 0px gap
+    for icon_size in [24.0_f32, 32.0, 35.0, 36.0, 40.0, 48.0, 72.0, 96.0] {
         let padding = (icon_size * (9.0 / 48.0)).max(6.0);
         let pill_thickness = icon_size + 2.0 * padding;
         let reserved = compute_pinned_dock_reserve_dips(icon_size);
         assert!(
-            reserved > pill_thickness + 10.0,
-            "reserved={} must exceed pill_thickness+10={} for icon_size={}",
+            (reserved - (pill_thickness + 10.0)).abs() < 1e-4,
+            "reserved={} must equal pill_thickness+10={} for icon_size={}",
             reserved,
             pill_thickness + 10.0,
             icon_size
         );
+    }
+
+    // 1b. Exact pixel-for-pixel flush alignment with MuelleScene::apply_frame across all DPIs & edges
+    let mon = RectI::new(0, 0, 1920, 1080);
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let cross_px = (280.0 * scale).round() as i32;
+        let win_cross_dips = cross_px as f32 / scale;
+        for icon_size in [24.0_f32, 32.0, 35.0, 36.0, 40.0, 48.0, 64.0, 72.0, 96.0] {
+            let padding = (icon_size * (9.0 / 48.0)).max(6.0);
+            let pill_thickness = icon_size + 2.0 * padding;
+
+            // Bottom edge: rendered pill top == work_area.bottom (0px gap, 0px overlap)
+            let bot_px = compute_pinned_dock_reserve_px(icon_size, AppBarEdge::Bottom, scale);
+            let win_top = mon.bottom - cross_px;
+            let pill_top_dips = win_cross_dips - 10.0 - pill_thickness;
+            let rendered_pill_top = win_top + (pill_top_dips * scale).round() as i32;
+            assert_eq!(
+                mon.bottom - bot_px,
+                rendered_pill_top,
+                "Bottom mismatch for icon_size={} scale={}",
+                icon_size,
+                scale
+            );
+
+            // Left edge: rendered pill right == work_area.left
+            let left_px = compute_pinned_dock_reserve_px(icon_size, AppBarEdge::Left, scale);
+            let rendered_pill_right = mon.left
+                + (10.0 * scale).round() as i32
+                + (pill_thickness * scale).round() as i32;
+            assert_eq!(
+                mon.left + left_px,
+                rendered_pill_right,
+                "Left mismatch for icon_size={} scale={}",
+                icon_size,
+                scale
+            );
+
+            // Right edge: rendered pill left == work_area.right
+            let right_px = compute_pinned_dock_reserve_px(icon_size, AppBarEdge::Right, scale);
+            let win_left = mon.right - cross_px;
+            let pill_left_dips = win_cross_dips - 10.0 - pill_thickness;
+            let rendered_pill_left = win_left + (pill_left_dips * scale).round() as i32;
+            assert_eq!(
+                mon.right - right_px,
+                rendered_pill_left,
+                "Right mismatch for icon_size={} scale={}",
+                icon_size,
+                scale
+            );
+        }
     }
 
     // 2. Work area calculation & satisfaction on primary and negative-Y secondary monitors
