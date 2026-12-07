@@ -15,7 +15,7 @@ use crate::platform::system_info::{
 };
 use crate::platform::taskbar::{
     compute_pinned_dock_reserve_px, ensure_taskbar_hidden, hide_windows_taskbar,
-    restore_windows_taskbar, set_preserve_taskbar_on_exit,
+    restore_windows_taskbar, set_preserve_taskbar_on_exit, set_taskbar_autohide_mode,
     should_preserve_taskbar_during_session_end, should_preserve_taskbar_on_exit,
     toggle_windows_taskbar, AppBarEdge, DockWorkAreaReservation,
 };
@@ -29,7 +29,8 @@ use crate::platform::window_tracker::{
     clear_pending_winevent_coalesce, fit_windows_above_pinned_dock, focus_app_windows,
     focus_window, force_quit_pids, friendly_app_name, get_window_flight_rects, hide_app_windows,
     is_any_fullscreen_game_foreground, is_fullscreen_game_on_monitor, is_group_foreground_live,
-    is_window_minimized_live, is_window_valid_live, live_foreground_on_monitor,
+    is_real_visible_window_live, is_window_minimized_live, is_window_valid_live,
+    live_foreground_on_monitor,
     live_foreground_overlaps_rect, minimize_window, normalize_app_key, query_process_aumid,
     quit_app_windows, set_dwm_transitions_disabled, show_app_windows, PinnedWindowClampState,
     WinEventWatcher, WM_MACDOCK_WINEVENT,
@@ -384,9 +385,16 @@ impl DockApp {
         self.in_appbar_sync = true;
         self.state.refresh_monitors();
 
-        if self.state.config.auto_hide == AutoHideMode::Never
-            && self.state.config.reserve_dock_work_area
-        {
+        let pinned_reserve = self.state.config.auto_hide == AutoHideMode::Never
+            && self.state.config.reserve_dock_work_area;
+        let use_taskbar_autohide = !(pinned_reserve
+            && self.state.config.position == DockPosition::Bottom);
+        if self.state.config.hide_windows_taskbar {
+            set_taskbar_autohide_mode(use_taskbar_autohide);
+            self.state.refresh_monitors();
+        }
+
+        if pinned_reserve {
             let mon = self.state.active_monitor().clone();
             let scale = mon.scale_factor();
             let (edge, max_len_dips) = match self.state.config.position {
@@ -1112,12 +1120,39 @@ impl DockApp {
                 }
                 return;
             }
-            // Didn't cross drag threshold -> single click ONLY if pointer is still over Dock & same icon!
+            // Didn't cross drag threshold -> single click if stationary OR still over/near the pressed icon!
             let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&mut pt).is_ok() } && self.input_bounds.contains(pt.x, pt.y) {
-                let current_slot = self.resolve_slot_at_cursor(pt);
-                if current_slot.is_none() || current_slot == Some(drag.slot_index) {
-                    self.activate_slot_click(drag.slot_index);
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                let threshold = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(5);
+                let stationary_click = (pt.x - drag.start_screen_x).abs() <= threshold
+                    && (pt.y - drag.start_screen_y).abs() <= threshold;
+                let still_near_pressed = self
+                    .state
+                    .layout
+                    .as_ref()
+                    .and_then(|l| {
+                        l.slots
+                            .get(drag.slot_index)
+                            .map(|s| (s.center_main, l.effective_base_size))
+                    })
+                    .map(|(cm, base)| {
+                        let (lx, ly) = self.screen_to_visual_dips(pt);
+                        let main = match self.state.config.position {
+                            DockPosition::Bottom => lx,
+                            DockPosition::Left | DockPosition::Right => ly,
+                        };
+                        (main - cm).abs() <= base * 0.72
+                    })
+                    .unwrap_or(false);
+                if stationary_click || self.input_bounds.contains(pt.x, pt.y) {
+                    let current_slot = self.resolve_slot_at_cursor(pt);
+                    if stationary_click
+                        || current_slot.is_none()
+                        || current_slot == Some(drag.slot_index)
+                        || still_near_pressed
+                    {
+                        self.activate_slot_click(drag.slot_index);
+                    }
                 }
             }
             return;
@@ -1810,8 +1845,51 @@ impl DockApp {
                     }
                 }
             }
-            DockSlotItem::RunningApp { windows, .. } => {
-                let _ = self.activate_or_toggle_app_windows(hidx, &windows);
+            DockSlotItem::RunningApp { app_key, exe_path, aumid, windows, .. } => {
+                let handled =
+                    !windows.is_empty() && self.activate_or_toggle_app_windows(hidx, &windows);
+                if !handled {
+                    self.state.refresh_windows();
+                    self.last_window_poll = Instant::now();
+                    let refreshed = self.state.slots.iter().enumerate().find_map(|(i, s)| {
+                        if let DockSlotItem::RunningApp {
+                            app_key: k,
+                            windows: ws,
+                            ..
+                        } = s
+                        {
+                            if *k == app_key && !ws.is_empty() {
+                                return Some((i, ws.clone()));
+                            }
+                        }
+                        None
+                    });
+                    if let Some((new_idx, fresh_windows)) = refreshed {
+                        let _ = self.activate_or_toggle_app_windows(new_idx, &fresh_windows);
+                    } else if !exe_path.is_empty() {
+                        let app_path = exe_path.clone();
+                        let app_aumid = aumid.clone();
+                        self.pending_window_refresh = true;
+                        self.schedule_delayed_window_refresh(300);
+                        std::thread::spawn(move || {
+                            let com_ok = unsafe {
+                                windows::Win32::System::Com::CoInitializeEx(
+                                    None,
+                                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                                )
+                                .is_ok()
+                            };
+                            if !activate_running_tray_app_by_path(&app_path) {
+                                launch_app(&app_path, None, app_aumid.as_deref());
+                            }
+                            if com_ok {
+                                unsafe {
+                                    windows::Win32::System::Com::CoUninitialize();
+                                }
+                            }
+                        });
+                    }
+                }
             }
             DockSlotItem::MinimizedWindow { window } => {
                 let mut animated = false;
@@ -3181,16 +3259,22 @@ impl DockApp {
             return false;
         }
 
-        let all_minimized = live_hwnds.iter().all(|&h| is_window_minimized_live(h));
+        let minimized_hwnds: Vec<isize> = live_hwnds
+            .iter()
+            .copied()
+            .filter(|&h| is_window_minimized_live(h))
+            .collect();
+        let has_real_visible = live_hwnds.iter().any(|&h| is_real_visible_window_live(h));
+        let all_minimized = !has_real_visible && !minimized_hwnds.is_empty();
         let is_foreground = is_group_foreground_live(&live_hwnds);
         let speed = self.state.config.genie_speed_secs;
 
         if all_minimized {
             // Restore secondary minimized windows first so the primary Genie-animated window ends on top!
-            for &h in live_hwnds.iter().skip(1) {
+            for &h in minimized_hwnds.iter().skip(1) {
                 focus_window(h);
             }
-            let first_hwnd = live_hwnds[0];
+            let first_hwnd = minimized_hwnds[0];
             let mut animated = false;
             if self.state.config.window_zoom_animation {
                 let (dx, dy) = self.slot_screen_center(slot_idx);

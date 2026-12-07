@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use macdock::config::persistence::load_config;
-use macdock::platform::taskbar::TaskbarSafetyGuard;
+use macdock::config::{AutoHideMode, DockPosition};
+use macdock::platform::taskbar::{set_taskbar_autohide_mode, TaskbarSafetyGuard};
 use macdock::platform::to_wide;
 use macdock::ui::dock_window::DockApp;
 use windows::core::PCWSTR;
@@ -96,7 +97,13 @@ fn main() {
         config.show_menu_bar
     );
 
-    // 4. Install 4-layer Taskbar Safety Guard (RAII Drop + Panic Hook + Ctrl-C + Hotkey Ctrl+Shift+Alt+T)
+    // 4. Install 4-layer Taskbar Safety Guard (RAII Drop + Panic Hook + Ctrl-C + Hotkey Ctrl+Shift+Alt+T).
+    //    When pinned at Bottom with work-area reservation, keep ABS_AUTOHIDE off while ghosting
+    //    Shell_TrayWnd so Electron/Chromium apps never render Windows 11's 2px white auto-hide seam.
+    let use_taskbar_autohide = !(config.auto_hide == AutoHideMode::Never
+        && config.reserve_dock_work_area
+        && config.position == DockPosition::Bottom);
+    set_taskbar_autohide_mode(use_taskbar_autohide);
     let _taskbar_guard = TaskbarSafetyGuard::install(config.hide_windows_taskbar);
 
     let _app = match DockApp::create(config) {

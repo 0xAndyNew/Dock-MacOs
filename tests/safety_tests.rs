@@ -847,3 +847,67 @@ fn pinned_dock_window_clamping_handles_dwm_borders_frameless_snapped_and_seconda
         true,
     ));
 }
+
+#[test]
+fn non_autohide_taskbar_delta_appbar_and_exact_work_area_matching() {
+    use macdock::platform::taskbar::{
+        compute_additional_appbar_strip_px, work_area_matches_exact_reservation, AppBarEdge,
+    };
+    use macdock::platform::RectI;
+
+    let mon = RectI::new(0, 0, 1920, 1080);
+    let win11_taskbar_work = RectI::new(0, 0, 1920, 1032); // 48px ghosted Shell_TrayWnd (ABS_AUTOHIDE=false)
+
+    // 1. Pinned Dock needs 59px -> stacks exact 11px AppBar on top of 48px ghosted taskbar (no ABS_AUTOHIDE!)
+    assert_eq!(
+        compute_additional_appbar_strip_px(mon, win11_taskbar_work, AppBarEdge::Bottom, 59),
+        Some(11)
+    );
+    // 2. Secondary monitor without native taskbar -> full 59px AppBar strip
+    assert_eq!(
+        compute_additional_appbar_strip_px(mon, mon, AppBarEdge::Bottom, 59),
+        Some(59)
+    );
+    // 3. Dock exactly matches 48px native taskbar -> 0px extra AppBar needed
+    assert_eq!(
+        compute_additional_appbar_strip_px(mon, win11_taskbar_work, AppBarEdge::Bottom, 48),
+        Some(0)
+    );
+    // 4. Crowded auto-shrunk Dock smaller than 48px taskbar -> None (signals ABS_AUTOHIDE fallback)
+    assert_eq!(
+        compute_additional_appbar_strip_px(mon, win11_taskbar_work, AppBarEdge::Bottom, 42),
+        None
+    );
+
+    // 5. Exact reservation matching accepts 1021 (59px) and rejects double-stacked 973 (107px)
+    assert!(work_area_matches_exact_reservation(
+        RectI::new(0, 0, 1920, 1021),
+        mon,
+        AppBarEdge::Bottom,
+        59
+    ));
+    assert!(!work_area_matches_exact_reservation(
+        RectI::new(0, 0, 1920, 973),
+        mon,
+        AppBarEdge::Bottom,
+        59
+    ));
+}
+
+#[test]
+fn focus_window_selector_prioritizes_real_visible_then_minimized_over_tiny_helpers() {
+    use macdock::platform::window_tracker::select_best_window_to_focus;
+
+    // Tiny 1x1 non-minimized helper window must NEVER shadow a real minimized Chrome/Electron window
+    let candidates = [(0x100, false, 1, 1), (0x200, true, 0, 0)];
+    assert_eq!(select_best_window_to_focus(&candidates), Some(0x200));
+
+    // Real visible window wins over minimized window
+    let candidates2 = [(0x200, true, 0, 0), (0x300, false, 1280, 720)];
+    assert_eq!(select_best_window_to_focus(&candidates2), Some(0x300));
+
+    // Fallback to first candidate if only tiny windows exist
+    let candidates3 = [(0x400, false, 16, 16)];
+    assert_eq!(select_best_window_to_focus(&candidates3), Some(0x400));
+    assert_eq!(select_best_window_to_focus(&[]), None);
+}

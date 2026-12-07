@@ -20,7 +20,10 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_LBUTTON, VK_MENU,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow,
 };
@@ -38,9 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HWND_TOP, OBJID_WINDOW, SC_MINIMIZE, SC_RESTORE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SC_MINIMIZE, SC_RESTORE,
+    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_CLOSE, WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
 };
@@ -1263,7 +1267,48 @@ pub fn is_window_minimized_live(hwnd_val: isize) -> bool {
 
 pub fn is_window_valid_live(hwnd_val: isize) -> bool {
     let hwnd = HWND(hwnd_val as *mut _);
-    unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        // Reject non-minimized cloaked ghost/other-desktop windows so they never shadow real windows
+        if !IsIconic(hwnd).as_bool() && is_window_cloaked(hwnd) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Returns `true` when `hwnd_val` is a real visible non-minimized window (larger than 32x32px),
+/// excluding tiny invisible/helper windows created by browsers and Electron apps.
+pub fn is_real_visible_window_live(hwnd_val: isize) -> bool {
+    if !is_window_valid_live(hwnd_val) || is_window_minimized_live(hwnd_val) {
+        return false;
+    }
+    let hwnd = HWND(hwnd_val as *mut _);
+    let r = get_extended_window_rect(hwnd);
+    r.width() > 32 && r.height() > 32
+}
+
+/// Pure selector for `focus_app_windows`: picks the highest-priority window from
+/// `(hwnd, is_minimized, width, height)` candidates:
+/// 1. First real visible non-minimized window (`width > 32 && height > 32`).
+/// 2. Otherwise first minimized window (so a tiny 0x0/1x1 helper never shadows a minimized main window!).
+/// 3. Otherwise first live window.
+pub fn select_best_window_to_focus(candidates: &[(isize, bool, i32, i32)]) -> Option<isize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(&(hwnd, _, _, _)) = candidates
+        .iter()
+        .find(|&&(_, iconic, w, h)| !iconic && w > 32 && h > 32)
+    {
+        return Some(hwnd);
+    }
+    if let Some(&(hwnd, _, _, _)) = candidates.iter().find(|&&(_, iconic, _, _)| iconic) {
+        return Some(hwnd);
+    }
+    Some(candidates[0].0)
 }
 
 /// Returns `(whole_window_rect, visible_extended_frame_rect)` for a live non-minimized window.
@@ -1327,14 +1372,46 @@ unsafe fn resolve_focus_target_hwnd(hwnd: HWND) -> HWND {
     }
 }
 
+unsafe fn is_window_foreground_or_owned(base_hwnd: HWND, target: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() {
+        return false;
+    }
+    if fg == target || fg == base_hwnd {
+        return true;
+    }
+    let root = GetAncestor(fg, GA_ROOTOWNER);
+    root == target || root == base_hwnd
+}
+
+unsafe fn send_extended_alt_key(up: bool) {
+    let flags = if up {
+        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_EXTENDEDKEY
+    };
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+}
+
 /// Brings a single window reliably to the foreground like the native Windows Taskbar:
 /// - Resolves `GetLastActivePopup` so apps with open modal dialogs activate the dialog directly.
 /// - Restores minimized windows synchronously (`ShowWindow(SW_RESTORE)` when responsive, falling
-///   back to `ShowWindowAsync` / `WM_SYSCOMMAND(SC_RESTORE)`) BEFORE activating so the window is
-///   never restored behind another open app.
-/// - Bypasses Windows' Foreground Lock cleanly for our `WS_EX_NOACTIVATE` Dock via temporary
-///   `AttachThreadInput` + `BringWindowToTop` + `SetWindowPos(HWND_TOP)` + `SetForegroundWindow`,
-///   with `SwitchToThisWindow` fallback for elevated/UIPI foreground apps.
+///   back to `ShowWindowAsync` / `WM_SYSCOMMAND(SC_RESTORE)` / `SwitchToThisWindow`) BEFORE activating.
+/// - Bypasses Windows 11 Foreground Lock cleanly for our `WS_EX_NOACTIVATE` Dock and delayed Genie
+///   restore timers via `AttachThreadInput`, safe non-topmost Z-order bump (`HWND_TOPMOST` ->
+///   `HWND_NOTOPMOST`), benign extended `VK_MENU` foreground unlock, and `SwitchToThisWindow`.
 pub fn focus_window(hwnd_val: isize) {
     let base_hwnd = HWND(hwnd_val as *mut _);
     unsafe {
@@ -1365,6 +1442,9 @@ pub fn focus_window(hwnd_val: isize) {
                     LPARAM(0),
                 );
             }
+            if IsIconic(base_hwnd).as_bool() {
+                SwitchToThisWindow(base_hwnd, true);
+            }
         }
         if target != base_hwnd && IsIconic(target).as_bool() {
             if !target_hung {
@@ -1372,12 +1452,20 @@ pub fn focus_window(hwnd_val: isize) {
             } else {
                 let _ = ShowWindowAsync(target, SW_RESTORE);
             }
+            if IsIconic(target).as_bool() {
+                SwitchToThisWindow(target, true);
+            }
+        }
+        if !IsWindowVisible(target).as_bool() {
+            let _ = ShowWindowAsync(target, SW_SHOW);
         }
 
+        // Pass 1: Direct activation
         let _ = BringWindowToTop(target);
         let _ = SetForegroundWindow(target);
 
-        if GetForegroundWindow() != target {
+        // Pass 2: AttachThreadInput with current foreground & target threads
+        if !is_window_foreground_or_owned(base_hwnd, target) {
             let fg = GetForegroundWindow();
             let cur_tid = GetCurrentThreadId();
             let fg_tid = if !fg.0.is_null() && IsWindow(fg).as_bool() {
@@ -1415,7 +1503,40 @@ pub fn focus_window(hwnd_val: isize) {
             }
         }
 
-        if GetForegroundWindow() != target {
+        // Pass 3: Guaranteed visual Z-order raise + benign Alt foreground-lock unlock
+        // (defeats Windows 11 Foreground Lock when called from WS_EX_NOACTIVATE Dock or WM_TIMER!)
+        if !is_window_foreground_or_owned(base_hwnd, target) {
+            let was_topmost =
+                (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+            if !was_topmost {
+                let _ = SetWindowPos(
+                    target,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    target,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+
+            send_extended_alt_key(false);
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            send_extended_alt_key(true);
+        }
+
+        // Pass 4: Final Shell SwitchToThisWindow fallback (also covers elevated UIPI targets)
+        if !is_window_foreground_or_owned(base_hwnd, target) {
             SwitchToThisWindow(target, true);
             let _ = SetWindowPos(
                 target,
@@ -1431,23 +1552,27 @@ pub fn focus_window(hwnd_val: isize) {
     }
 }
 
-/// macOS / Muelle Dock click activation: picks the best front window (preferring visible
-/// non-minimized, or the first valid minimized window if all are minimized) and focuses it cleanly.
+/// macOS / Muelle Dock click activation: picks the best front window (preferring real visible
+/// non-minimized windows > minimized windows > tiny helpers) and brings it reliably to front.
 pub fn focus_app_windows(hwnds: &[isize]) {
-    let live: Vec<isize> = hwnds
+    let candidates: Vec<(isize, bool, i32, i32)> = hwnds
         .iter()
         .copied()
         .filter(|&h| is_window_valid_live(h))
+        .map(|h| {
+            let iconic = is_window_minimized_live(h);
+            let (w, h_px) = if iconic {
+                (0, 0)
+            } else {
+                let r = get_extended_window_rect(HWND(h as *mut _));
+                (r.width(), r.height())
+            };
+            (h, iconic, w, h_px)
+        })
         .collect();
-    if live.is_empty() {
-        return;
+    if let Some(best) = select_best_window_to_focus(&candidates) {
+        focus_window(best);
     }
-    let best = live
-        .iter()
-        .copied()
-        .find(|&h| !is_window_minimized_live(h))
-        .unwrap_or(live[0]);
-    focus_window(best);
 }
 
 /// Minimizes a window reliably across all monitors & app frameworks (Win32, Electron, UWP, WPF).

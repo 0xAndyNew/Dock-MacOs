@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static TASKBAR_USE_AUTOHIDE: AtomicBool = AtomicBool::new(true);
 static PRESERVE_TASKBAR_ON_EXIT: AtomicBool = AtomicBool::new(false);
 const GHOST_STYLES: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
 
@@ -169,8 +170,13 @@ fn set_ghost(hwnd: HWND, ghost: bool) {
     }
 }
 
-/// Hides the native Windows 10/11 Taskbar cleanly on all monitors using Muelle's auto-hide + ghost method.
-pub fn hide_windows_taskbar() {
+/// Hides the native Windows 10/11 Taskbar cleanly on all monitors.
+/// When `use_autohide` is `true` (Auto-Hide Dock or Left/Right edge), enables `ABS_AUTOHIDE`
+/// so the bottom strip is freed. When `false` (Pinned Bottom Dock), keeps `ABS_AUTOHIDE` off
+/// while ghosting the taskbar (`alpha=0 + click-through`) so Windows 11 Electron/Chromium apps
+/// never draw their 2px white auto-hide bottom seam!
+pub fn hide_windows_taskbar_with_mode(use_autohide: bool) {
+    TASKBAR_USE_AUTOHIDE.store(use_autohide, Ordering::SeqCst);
     let bars = find_all_taskbars();
     if bars.is_empty() {
         return;
@@ -193,9 +199,14 @@ pub fn hide_windows_taskbar() {
         }
     }
 
-    // Enable Windows auto-hide so work area is freed, then ghost every taskbar window (alpha=0 + click-through)
-    if query_windows_autohide() == Some(false) {
-        set_windows_autohide(true);
+    // Ghost BEFORE toggling autohide so Shell_TrayWnd never flashes visibly during state transitions
+    for &hwnd in &bars {
+        if !is_ghosted(hwnd) {
+            set_ghost(hwnd, true);
+        }
+    }
+    if query_windows_autohide() != Some(use_autohide) {
+        set_windows_autohide(use_autohide);
     }
     for hwnd in bars {
         if !is_ghosted(hwnd) {
@@ -205,18 +216,42 @@ pub fn hide_windows_taskbar() {
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
 }
 
+/// Switches whether a hidden native Windows Taskbar uses `ABS_AUTOHIDE` without unghosting it.
+pub fn set_taskbar_autohide_mode(use_autohide: bool) {
+    TASKBAR_USE_AUTOHIDE.store(use_autohide, Ordering::SeqCst);
+    if !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+        return;
+    }
+    hide_windows_taskbar_with_mode(use_autohide);
+}
+
+pub fn is_taskbar_using_autohide() -> bool {
+    TASKBAR_USE_AUTOHIDE.load(Ordering::SeqCst)
+}
+
+/// Hides the native Windows 10/11 Taskbar cleanly on all monitors using Muelle's auto-hide + ghost method.
+pub fn hide_windows_taskbar() {
+    hide_windows_taskbar_with_mode(TASKBAR_USE_AUTOHIDE.load(Ordering::SeqCst));
+}
+
 /// Repairs taskbar ghosting and auto-hide if Explorer launched late, restarted, or reset window attributes.
 pub fn ensure_taskbar_hidden() {
+    let use_autohide = TASKBAR_USE_AUTOHIDE.load(Ordering::SeqCst);
     let bars = find_all_taskbars();
     if bars.is_empty() {
         return;
     }
     if !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
-        hide_windows_taskbar();
+        hide_windows_taskbar_with_mode(use_autohide);
         return;
     }
-    if query_windows_autohide() == Some(false) {
-        set_windows_autohide(true);
+    if query_windows_autohide() != Some(use_autohide) {
+        for &hwnd in &bars {
+            if !is_ghosted(hwnd) {
+                set_ghost(hwnd, true);
+            }
+        }
+        set_windows_autohide(use_autohide);
     }
     for hwnd in bars {
         if !is_ghosted(hwnd) {
@@ -473,6 +508,74 @@ pub fn work_area_satisfies_reservation(
     }
 }
 
+/// Verifies whether `live_work` matches the exact target reservation edge (within ±2px)
+/// so a hidden native taskbar cannot accidentally over-reserve space beneath a pinned Dock.
+pub fn work_area_matches_exact_reservation(
+    live_work: RectI,
+    monitor_bounds: RectI,
+    edge: AppBarEdge,
+    thickness_px: i32,
+) -> bool {
+    if live_work.width() <= 0 || live_work.height() <= 0 {
+        return false;
+    }
+    let t = thickness_px.max(0);
+    match edge {
+        AppBarEdge::Bottom => (live_work.bottom - (monitor_bounds.bottom - t)).abs() <= 2,
+        AppBarEdge::Left => (live_work.left - (monitor_bounds.left + t)).abs() <= 2,
+        AppBarEdge::Right => (live_work.right - (monitor_bounds.right - t)).abs() <= 2,
+        AppBarEdge::Top => (live_work.top - (monitor_bounds.top + t)).abs() <= 2,
+    }
+}
+
+/// Computes how many additional pixels our AppBar needs to reserve on top of an already-reserved
+/// ghosted native taskbar (`ABS_AUTOHIDE = false`). Returns:
+/// - `Some(extra)` (`extra >= 0`) when the native taskbar already occupies `<= thickness_px`
+///   and stacking `extra` pixels reaches the exact flush edge.
+/// - `None` when the native taskbar occupies MORE than `thickness_px` (caller must enable `ABS_AUTOHIDE`).
+pub fn compute_additional_appbar_strip_px(
+    monitor_bounds: RectI,
+    base_work_area: RectI,
+    edge: AppBarEdge,
+    thickness_px: i32,
+) -> Option<i32> {
+    let t = thickness_px.max(1);
+    match edge {
+        AppBarEdge::Bottom => {
+            let desired_bottom = monitor_bounds.bottom - t;
+            if base_work_area.bottom < desired_bottom - 1 {
+                None
+            } else {
+                Some((base_work_area.bottom - desired_bottom).max(0))
+            }
+        }
+        AppBarEdge::Top => {
+            let desired_top = monitor_bounds.top + t;
+            if base_work_area.top > desired_top + 1 {
+                None
+            } else {
+                Some((desired_top - base_work_area.top).max(0))
+            }
+        }
+        AppBarEdge::Left => {
+            let desired_left = monitor_bounds.left + t;
+            if base_work_area.left > desired_left + 1 {
+                None
+            } else {
+                Some((desired_left - base_work_area.left).max(0))
+            }
+        }
+        AppBarEdge::Right => {
+            let desired_right = monitor_bounds.right - t;
+            if base_work_area.right < desired_right - 1 {
+                None
+            } else {
+                Some((base_work_area.right - desired_right).max(0))
+            }
+        }
+    }
+}
+
 static SPI_WORKAREA_BACKUPS: OnceLock<Mutex<Vec<(RectI, RectI)>>> = OnceLock::new();
 static ANCHOR_CLASS_ONCE: Once = Once::new();
 
@@ -606,6 +709,7 @@ pub struct DockWorkAreaReservation {
     monitor_bounds: RectI,
     edge: AppBarEdge,
     thickness_px: i32,
+    hide_windows_taskbar: bool,
     reserved_work_area: RectI,
     spi_fallback_active: bool,
     spi_restore_work_area: RectI,
@@ -622,77 +726,109 @@ impl DockWorkAreaReservation {
         hide_windows_taskbar: bool,
     ) -> Self {
         let t = thickness_px.max(1);
-        let desired_strip = match edge {
-            AppBarEdge::Bottom => RectI::new(
-                monitor_bounds.left,
-                (monitor_bounds.bottom - t).max(monitor_bounds.top),
-                monitor_bounds.right,
-                monitor_bounds.bottom,
-            ),
-            AppBarEdge::Top => RectI::new(
-                monitor_bounds.left,
-                monitor_bounds.top,
-                monitor_bounds.right,
-                (monitor_bounds.top + t).min(monitor_bounds.bottom),
-            ),
-            AppBarEdge::Left => RectI::new(
-                monitor_bounds.left,
-                monitor_bounds.top,
-                (monitor_bounds.left + t).min(monitor_bounds.right),
-                monitor_bounds.bottom,
-            ),
-            AppBarEdge::Right => RectI::new(
-                (monitor_bounds.right - t).max(monitor_bounds.left),
-                monitor_bounds.top,
-                monitor_bounds.right,
-                monitor_bounds.bottom,
-            ),
-        };
+        let pre_work = query_monitor_work_area(monitor_bounds).unwrap_or(current_work_area);
 
-        let anchor_hwnd = create_appbar_anchor_window(notify_hwnd, desired_strip).unwrap_or_default();
-        let mut appbar = if !anchor_hwnd.0.is_null() {
-            let mut bar = AppBarReservation::new(anchor_hwnd, callback_msg);
-            let assigned = bar.set_position(edge, desired_strip);
-            unsafe {
-                let _ = SetWindowPos(
-                    anchor_hwnd,
-                    HWND_TOPMOST,
-                    assigned.left,
-                    assigned.top,
-                    assigned.width().max(1),
-                    assigned.height().max(1),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: anchor_hwnd,
-                    uEdge: edge.to_win32(),
-                    rc: RECT::from(assigned),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_WINDOWPOSCHANGED, &mut abd);
+        // When hiding Windows Taskbar on a pinned Bottom Dock without ABS_AUTOHIDE (eliminating
+        // Windows 11's 2px white Electron/Chromium auto-hide seam), Shell_TrayWnd already reserves
+        // its native strip (48px) invisibly, so our AppBar only reserves the exact remaining delta!
+        let appbar_strip_px = if hide_windows_taskbar
+            && edge == AppBarEdge::Bottom
+            && !is_taskbar_using_autohide()
+        {
+            match compute_additional_appbar_strip_px(monitor_bounds, pre_work, edge, t) {
+                Some(extra) => extra,
+                None => {
+                    // Native taskbar is taller than the Dock (e.g. crowded auto-shrunk Dock < 48px)
+                    // -> fall back cleanly to ABS_AUTOHIDE + full AppBar reservation.
+                    set_taskbar_autohide_mode(true);
+                    t
+                }
             }
-            Some(bar)
         } else {
-            None
+            t
         };
 
-        let live_work = query_monitor_work_area(monitor_bounds).unwrap_or(current_work_area);
-        let (reserved_work_area, spi_fallback_active, spi_restore_work_area) =
-            if !work_area_satisfies_reservation(live_work, monitor_bounds, edge, t) {
-                let base = if hide_windows_taskbar {
-                    monitor_bounds
-                } else {
-                    live_work
-                };
-                let target_work = compute_target_work_area(monitor_bounds, base, edge, t);
-                apply_spi_work_area(target_work);
-                record_spi_workarea_backup(monitor_bounds, base);
-                let after = query_monitor_work_area(monitor_bounds).unwrap_or(target_work);
-                (after, true, base)
-            } else {
-                (live_work, false, live_work)
+        let (anchor_hwnd, mut appbar) = if appbar_strip_px > 0 {
+            let desired_strip = match edge {
+                AppBarEdge::Bottom => RectI::new(
+                    monitor_bounds.left,
+                    (monitor_bounds.bottom - appbar_strip_px).max(monitor_bounds.top),
+                    monitor_bounds.right,
+                    monitor_bounds.bottom,
+                ),
+                AppBarEdge::Top => RectI::new(
+                    monitor_bounds.left,
+                    monitor_bounds.top,
+                    monitor_bounds.right,
+                    (monitor_bounds.top + appbar_strip_px).min(monitor_bounds.bottom),
+                ),
+                AppBarEdge::Left => RectI::new(
+                    monitor_bounds.left,
+                    monitor_bounds.top,
+                    (monitor_bounds.left + appbar_strip_px).min(monitor_bounds.right),
+                    monitor_bounds.bottom,
+                ),
+                AppBarEdge::Right => RectI::new(
+                    (monitor_bounds.right - appbar_strip_px).max(monitor_bounds.left),
+                    monitor_bounds.top,
+                    monitor_bounds.right,
+                    monitor_bounds.bottom,
+                ),
             };
+
+            let anchor_hwnd =
+                create_appbar_anchor_window(notify_hwnd, desired_strip).unwrap_or_default();
+            let appbar = if !anchor_hwnd.0.is_null() {
+                let mut bar = AppBarReservation::new(anchor_hwnd, callback_msg);
+                let assigned = bar.set_position(edge, desired_strip);
+                unsafe {
+                    let _ = SetWindowPos(
+                        anchor_hwnd,
+                        HWND_TOPMOST,
+                        assigned.left,
+                        assigned.top,
+                        assigned.width().max(1),
+                        assigned.height().max(1),
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let mut abd = APPBARDATA {
+                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                        hWnd: anchor_hwnd,
+                        uEdge: edge.to_win32(),
+                        rc: RECT::from(assigned),
+                        ..Default::default()
+                    };
+                    SHAppBarMessage(ABM_WINDOWPOSCHANGED, &mut abd);
+                }
+                Some(bar)
+            } else {
+                None
+            };
+            (anchor_hwnd, appbar)
+        } else {
+            (HWND::default(), None)
+        };
+
+        let live_work = query_monitor_work_area(monitor_bounds).unwrap_or(pre_work);
+        let is_valid = if hide_windows_taskbar {
+            work_area_matches_exact_reservation(live_work, monitor_bounds, edge, t)
+        } else {
+            work_area_satisfies_reservation(live_work, monitor_bounds, edge, t)
+        };
+        let (reserved_work_area, spi_fallback_active, spi_restore_work_area) = if !is_valid {
+            let base = if hide_windows_taskbar {
+                monitor_bounds
+            } else {
+                live_work
+            };
+            let target_work = compute_target_work_area(monitor_bounds, base, edge, t);
+            apply_spi_work_area(target_work);
+            record_spi_workarea_backup(monitor_bounds, base);
+            let after = query_monitor_work_area(monitor_bounds).unwrap_or(target_work);
+            (after, true, base)
+        } else {
+            (live_work, false, live_work)
+        };
 
         // Keep `appbar` alive until Drop; suppress unused_mut warning if needed
         let _ = &mut appbar;
@@ -703,6 +839,7 @@ impl DockWorkAreaReservation {
             monitor_bounds,
             edge,
             thickness_px: t,
+            hide_windows_taskbar,
             reserved_work_area,
             spi_fallback_active,
             spi_restore_work_area,
@@ -717,18 +854,42 @@ impl DockWorkAreaReservation {
 
     pub fn is_live_work_area_valid(&self) -> bool {
         query_monitor_work_area(self.monitor_bounds).map_or(false, |live| {
-            work_area_satisfies_reservation(live, self.monitor_bounds, self.edge, self.thickness_px)
+            if self.hide_windows_taskbar {
+                work_area_matches_exact_reservation(
+                    live,
+                    self.monitor_bounds,
+                    self.edge,
+                    self.thickness_px,
+                )
+            } else {
+                work_area_satisfies_reservation(
+                    live,
+                    self.monitor_bounds,
+                    self.edge,
+                    self.thickness_px,
+                )
+            }
         })
     }
 
     pub fn work_area(&self) -> RectI {
         if let Some(live) = query_monitor_work_area(self.monitor_bounds) {
-            if work_area_satisfies_reservation(
-                live,
-                self.monitor_bounds,
-                self.edge,
-                self.thickness_px,
-            ) {
+            let ok = if self.hide_windows_taskbar {
+                work_area_matches_exact_reservation(
+                    live,
+                    self.monitor_bounds,
+                    self.edge,
+                    self.thickness_px,
+                )
+            } else {
+                work_area_satisfies_reservation(
+                    live,
+                    self.monitor_bounds,
+                    self.edge,
+                    self.thickness_px,
+                )
+            };
+            if ok {
                 return live;
             }
         }
