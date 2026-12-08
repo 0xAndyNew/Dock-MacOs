@@ -1023,3 +1023,47 @@ fn universal_url_shortcut_parsing_auxiliary_filter_and_running_game_tokens() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn minimized_and_visible_windows_order_newest_first_by_mru_and_zorder_fallback() {
+    use macdock::platform::window_tracker::{
+        order_minimized_windows_newest_first, order_visible_windows_newest_first,
+    };
+    use std::collections::HashMap;
+
+    // 1. Tracked MRU order: newest minimized/focused wins regardless of EnumWindows Z-order
+    let mut mru = HashMap::new();
+    mru.insert(101_isize, 5_u64);
+    mru.insert(202_isize, 12_u64);
+    mru.insert(303_isize, 9_u64);
+    assert_eq!(
+        order_minimized_windows_newest_first(&[101, 303, 202], &mru),
+        vec![202, 303, 101]
+    );
+
+    // 2. Reverse Z-order fallback when MRU is empty (pre-existing minimized windows):
+    // EnumWindows yields [oldest, newer] -> newest comes first!
+    let empty_mru = HashMap::new();
+    assert_eq!(
+        order_minimized_windows_newest_first(&[10, 20], &empty_mru),
+        vec![20, 10]
+    );
+
+    // 3. Partial MRU: tracked window wins over untracked window
+    let mut partial_mru = HashMap::new();
+    partial_mru.insert(10_isize, 1_u64);
+    assert_eq!(
+        order_minimized_windows_newest_first(&[10, 20], &partial_mru),
+        vec![10, 20]
+    );
+
+    // 4. Visible window ordering: higher MRU wins; Z-order top (index 0) wins when MRU is empty
+    assert_eq!(
+        order_visible_windows_newest_first(&[101, 303, 202], &mru),
+        vec![202, 303, 101]
+    );
+    assert_eq!(
+        order_visible_windows_newest_first(&[10, 20], &empty_mru),
+        vec![10, 20]
+    );
+}

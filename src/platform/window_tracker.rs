@@ -1314,6 +1314,58 @@ pub fn select_best_window_to_focus(candidates: &[(isize, bool, i32, i32)]) -> Op
     Some(candidates[0].0)
 }
 
+/// Orders minimized window HWNDs from newest (most recently active/minimized) to oldest.
+/// Uses tracked MRU sequence numbers first, falling back to reverse `EnumWindows` order
+/// (Windows pushes each newly minimized window to `HWND_BOTTOM`, so larger index = newer).
+pub fn order_minimized_windows_newest_first(
+    minimized_hwnds: &[isize],
+    mru_seq: &HashMap<isize, u64>,
+) -> Vec<isize> {
+    let mut indexed: Vec<(usize, isize)> = minimized_hwnds.iter().copied().enumerate().collect();
+    indexed.sort_by(|&(ia, ha), &(ib, hb)| {
+        let sa = mru_seq.get(&ha).copied().unwrap_or(0);
+        let sb = mru_seq.get(&hb).copied().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| ib.cmp(&ia))
+    });
+    indexed.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Orders live window HWNDs from newest (most recently active) to oldest.
+/// Uses tracked MRU sequence numbers first, falling back to `EnumWindows` Z-order
+/// (smaller index = closer to top of Z-order).
+pub fn order_visible_windows_newest_first(
+    live_hwnds: &[isize],
+    mru_seq: &HashMap<isize, u64>,
+) -> Vec<isize> {
+    let mut indexed: Vec<(usize, isize)> = live_hwnds.iter().copied().enumerate().collect();
+    indexed.sort_by(|&(ia, ha), &(ib, hb)| {
+        let sa = mru_seq.get(&ha).copied().unwrap_or(0);
+        let sb = mru_seq.get(&hb).copied().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| ia.cmp(&ib))
+    });
+    indexed.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Restores an iconic (minimized) window back onto the screen WITHOUT aggressively stealing
+/// foreground focus or flashing topmost Z-order, so secondary older windows can be restored
+/// underneath before the primary newest window is focused on top.
+pub fn restore_window_background(hwnd_val: isize) {
+    let hwnd = HWND(hwnd_val as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsIconic(hwnd).as_bool() {
+            return;
+        }
+        if !IsHungAppWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+        }
+    }
+}
+
 /// Returns `(whole_window_rect, visible_extended_frame_rect)` for a live non-minimized window.
 /// Used by Muelle's Genie engine so the DWM stand-in thumbnail aligns pixel-perfectly while
 /// the screen capture copies only the visible frame (without invisible Win11 resize borders).

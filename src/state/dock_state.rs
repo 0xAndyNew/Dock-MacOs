@@ -152,6 +152,8 @@ pub struct DockState {
     pub icon_cache: IconCache,
     pub thumbnail_cache: HashMap<isize, IconImage>,
     pub last_window_rects: HashMap<isize, RectI>,
+    pub window_mru_seq: u64,
+    pub window_mru: HashMap<isize, u64>,
     /// Cache for resolved `.lnk` shortcut paths -> `Some((target_exe, optional_args))`
     pub resolved_links: HashMap<String, Option<(String, Option<String>)>>,
 
@@ -212,6 +214,8 @@ impl DockState {
             icon_cache: IconCache::new(),
             thumbnail_cache: HashMap::new(),
             last_window_rects: HashMap::new(),
+            window_mru_seq: 0,
+            window_mru: HashMap::new(),
             resolved_links: HashMap::new(),
             hover_blend: Spring::macos_hover(0.0),
             visibility_slide: Spring::macos_slide(1.0),
@@ -319,6 +323,9 @@ impl DockState {
         }
 
         if let Some((name, fg_hwnd, fg_pid)) = fg_info {
+            if fg_hwnd != 0 && fg_hwnd != self.foreground_hwnd {
+                self.touch_window_mru(fg_hwnd);
+            }
             self.foreground_app_name = name;
             self.foreground_hwnd = fg_hwnd;
             self.foreground_pid = fg_pid;
@@ -328,6 +335,8 @@ impl DockState {
             .retain(|hwnd, _| new_windows.iter().any(|w| w.hwnd == *hwnd));
         self.last_window_rects
             .retain(|hwnd, _| new_windows.iter().any(|w| w.hwnd == *hwnd));
+        self.window_mru
+            .retain(|hwnd, _| new_windows.iter().any(|w| w.hwnd == *hwnd));
 
         self.windows = new_windows;
 
@@ -335,6 +344,14 @@ impl DockState {
             self.rebuild_slots();
         }
         windows_changed || fg_changed
+    }
+
+    pub fn touch_window_mru(&mut self, hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        self.window_mru_seq = self.window_mru_seq.wrapping_add(1);
+        self.window_mru.insert(hwnd, self.window_mru_seq);
     }
 
     pub fn poll_background_status(&mut self) {

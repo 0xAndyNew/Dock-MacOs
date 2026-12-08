@@ -30,10 +30,10 @@ use crate::platform::window_tracker::{
     focus_window, force_quit_pids, friendly_app_name, get_window_flight_rects, hide_app_windows,
     is_any_fullscreen_game_foreground, is_fullscreen_game_on_monitor, is_group_foreground_live,
     is_real_visible_window_live, is_window_minimized_live, is_window_valid_live,
-    live_foreground_on_monitor,
-    live_foreground_overlaps_rect, minimize_window, normalize_app_key, query_process_aumid,
-    quit_app_windows, set_dwm_transitions_disabled, show_app_windows, PinnedWindowClampState,
-    WinEventWatcher, WM_MACDOCK_WINEVENT,
+    live_foreground_on_monitor, live_foreground_overlaps_rect, minimize_window, normalize_app_key,
+    order_minimized_windows_newest_first, order_visible_windows_newest_first, query_process_aumid,
+    quit_app_windows, restore_window_background, set_dwm_transitions_disabled, show_app_windows,
+    PinnedWindowClampState, TrackedWindow, WinEventWatcher, WM_MACDOCK_WINEVENT,
 };
 use crate::platform::{
     allow_uipi_messages_for_window, can_launch_as_admin, copy_text_to_clipboard,
@@ -71,16 +71,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WindowFromPoint, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SPI_SETWORKAREA,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZENS, IDC_SIZEWE, SM_CXDRAG, SM_SWAPBUTTON, SPI_SETWORKAREA, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APPBAR_DOCK: u32 = 0x8000 + 205;
@@ -171,6 +172,7 @@ pub struct DockApp {
     /// Genie ONLY launches once Windows confirms minimize via `EVENT_SYSTEM_MINIMIZESTART` (exact Muelle!),
     /// so an app that refuses/blocks minimizing NEVER plays a fake Genie animation!
     pending_dock_minimizes: Vec<(isize, usize, RectI, RectI, Instant)>,
+    recent_batch_minimizes: Vec<(isize, Instant)>,
     calmed_windows: Vec<isize>,
     startup_guard_until: Instant,
 }
@@ -352,6 +354,7 @@ impl DockApp {
                 input_hwnd_hidden: false,
                 tray_overflow_open_on_press: false,
                 pending_dock_minimizes: Vec::new(),
+                recent_batch_minimizes: Vec::new(),
                 calmed_windows: Vec::new(),
                 startup_guard_until: Instant::now() + Duration::from_secs(12),
             });
@@ -1907,6 +1910,7 @@ impl DockApp {
                 self.zoom_animator.flush_pending();
                 set_dwm_transitions_disabled(window.hwnd, false);
                 focus_window(window.hwnd);
+                self.state.touch_window_mru(window.hwnd);
                 self.pending_window_refresh = true;
                 self.schedule_delayed_window_refresh(220);
             }
@@ -2132,17 +2136,19 @@ impl DockApp {
                     }),
                 ],
                 Some(DockSlotItem::PinnedApp { pinned_index, app, windows, .. }) => {
+                    let sorted_windows = self.sort_windows_mru(&windows);
                     build_app_context_menu(
                         &app.name,
                         &app.path,
                         app.args.clone(),
                         app.aumid.clone(),
                         Some(pinned_index),
-                        &windows,
+                        &sorted_windows,
                     )
                 }
                 Some(DockSlotItem::RunningApp { name, exe_path, aumid, windows, .. }) => {
-                    build_app_context_menu(&name, &exe_path, None, aumid, None, &windows)
+                    let sorted_windows = self.sort_windows_mru(&windows);
+                    build_app_context_menu(&name, &exe_path, None, aumid, None, &sorted_windows)
                 }
                 Some(DockSlotItem::MinimizedWindow { window }) => {
                     let pin_candidate = build_pinned_app_from_running(
@@ -2750,8 +2756,30 @@ impl DockApp {
                     self.pending_window_refresh = true;
                 }
                 UiCommand::ShowAppWindows(hs) => {
-                    show_app_windows(&hs);
+                    let minimized_only: Vec<isize> = hs
+                        .iter()
+                        .copied()
+                        .filter(|&h| is_window_valid_live(h) && is_window_minimized_live(h))
+                        .collect();
+                    if !minimized_only.is_empty() {
+                        let ordered = order_minimized_windows_newest_first(
+                            &minimized_only,
+                            &self.state.window_mru,
+                        );
+                        self.zoom_animator.flush_pending();
+                        for &h in ordered.iter().skip(1).rev() {
+                            set_dwm_transitions_disabled(h, false);
+                            restore_window_background(h);
+                        }
+                        let newest = ordered[0];
+                        set_dwm_transitions_disabled(newest, false);
+                        focus_window(newest);
+                        self.state.touch_window_mru(newest);
+                    } else {
+                        show_app_windows(&hs);
+                    }
                     self.pending_window_refresh = true;
+                    self.schedule_delayed_window_refresh(220);
                 }
                 UiCommand::QuitAppWindows(hs) => {
                     quit_app_windows(&hs);
@@ -2765,6 +2793,7 @@ impl DockApp {
                     self.zoom_animator.flush_pending();
                     set_dwm_transitions_disabled(h, false);
                     focus_window(h);
+                    self.state.touch_window_mru(h);
                     self.pending_window_refresh = true;
                     self.schedule_delayed_window_refresh(220);
                 }
@@ -3232,16 +3261,21 @@ impl DockApp {
         let is_foreground = is_group_foreground_live(&live_hwnds);
 
         if all_minimized {
-            // Restore & focus immediately on mouse click (native Windows foreground permission,
-            // zero 300ms timer delay!) so apps ALWAYS come straight to the front like Windows Taskbar.
+            // Restore older windows underneath first, then restore & focus the newest
+            // (most recently used/minimized) window last so it always lands on top!
+            let ordered = order_minimized_windows_newest_first(
+                &minimized_hwnds,
+                &self.state.window_mru,
+            );
             self.zoom_animator.flush_pending();
-            for &h in minimized_hwnds.iter().skip(1) {
+            for &h in ordered.iter().skip(1).rev() {
                 set_dwm_transitions_disabled(h, false);
-                focus_window(h);
+                restore_window_background(h);
             }
-            let first_hwnd = minimized_hwnds[0];
-            set_dwm_transitions_disabled(first_hwnd, false);
-            focus_window(first_hwnd);
+            let newest_hwnd = ordered[0];
+            set_dwm_transitions_disabled(newest_hwnd, false);
+            focus_window(newest_hwnd);
+            self.state.touch_window_mru(newest_hwnd);
             self.pending_window_refresh = true;
             self.schedule_delayed_window_refresh(220);
         } else if is_foreground {
@@ -3249,48 +3283,94 @@ impl DockApp {
             // Record pre-minimize rects & Dock slot FIRST, then request real minimize; Genie ONLY
             // launches when Windows confirms `EVENT_SYSTEM_MINIMIZESTART` (exact Muelle design:
             // never plays a fake Genie if a window on any monitor refuses/blocks minimizing!).
+            let fg_val = unsafe { GetForegroundWindow().0 as isize };
+            if fg_val != 0 && live_hwnds.contains(&fg_val) {
+                self.state.touch_window_mru(fg_val);
+            }
+            let to_minimize: Vec<&TrackedWindow> = windows
+                .iter()
+                .filter(|w| is_window_valid_live(w.hwnd) && !is_window_minimized_live(w.hwnd))
+                .collect();
+            if to_minimize.len() >= 2 {
+                self.recent_batch_minimizes
+                    .retain(|(_, at)| at.elapsed().as_millis() < 1500);
+                let now = Instant::now();
+                for w in &to_minimize {
+                    self.recent_batch_minimizes.retain(|(h, _)| *h != w.hwnd);
+                    self.recent_batch_minimizes.push((w.hwnd, now));
+                }
+            }
             self.pending_dock_minimizes
                 .retain(|(_, _, _, _, at)| at.elapsed().as_millis() < 1000);
-            for w in windows {
-                if is_window_valid_live(w.hwnd) && !is_window_minimized_live(w.hwnd) {
-                    let rects = get_window_flight_rects(w.hwnd).or_else(|| {
-                        self.state
-                            .last_window_rects
-                            .get(&w.hwnd)
-                            .copied()
-                            .map(|r| (r, r))
-                    });
-                    if let Some((whole, vis)) = rects {
-                        if vis.width() > 40 && vis.height() > 40 {
-                            self.state.last_window_rects.insert(w.hwnd, vis);
-                        }
-                        self.pending_dock_minimizes.retain(|(h, _, _, _, _)| *h != w.hwnd);
-                        self.pending_dock_minimizes
-                            .push((w.hwnd, slot_idx, whole, vis, Instant::now()));
+            for w in to_minimize {
+                let rects = get_window_flight_rects(w.hwnd).or_else(|| {
+                    self.state
+                        .last_window_rects
+                        .get(&w.hwnd)
+                        .copied()
+                        .map(|r| (r, r))
+                });
+                if let Some((whole, vis)) = rects {
+                    if vis.width() > 40 && vis.height() > 40 {
+                        self.state.last_window_rects.insert(w.hwnd, vis);
                     }
-                    set_dwm_transitions_disabled(w.hwnd, true);
-                    if !minimize_window(w.hwnd) {
-                        // Clean up if Windows UIPI declined minimizing an elevated window from a standard-user Dock
-                        set_dwm_transitions_disabled(w.hwnd, false);
-                        self.pending_dock_minimizes.retain(|(h, _, _, _, _)| *h != w.hwnd);
-                    }
+                    self.pending_dock_minimizes.retain(|(h, _, _, _, _)| *h != w.hwnd);
+                    self.pending_dock_minimizes
+                        .push((w.hwnd, slot_idx, whole, vis, Instant::now()));
+                }
+                set_dwm_transitions_disabled(w.hwnd, true);
+                if !minimize_window(w.hwnd) {
+                    // Clean up if Windows UIPI declined minimizing an elevated window from a standard-user Dock
+                    set_dwm_transitions_disabled(w.hwnd, false);
+                    self.pending_dock_minimizes.retain(|(h, _, _, _, _)| *h != w.hwnd);
                 }
             }
             self.pending_window_refresh = true;
             self.schedule_delayed_window_refresh(220);
             self.set_high_fps(true);
         } else {
-            // App is visible in the background -> bring cleanly to front immediately!
+            // App is visible in the background -> bring newest window cleanly to front immediately!
             self.zoom_animator.flush_pending();
-            focus_app_windows(&live_hwnds);
+            let ordered_live =
+                order_visible_windows_newest_first(&live_hwnds, &self.state.window_mru);
+            focus_app_windows(&ordered_live);
             self.pending_window_refresh = true;
             self.schedule_delayed_window_refresh(220);
         }
         true
     }
 
+    fn sort_windows_mru(&self, windows: &[TrackedWindow]) -> Vec<TrackedWindow> {
+        let mut indexed: Vec<(usize, TrackedWindow)> = windows.iter().cloned().enumerate().collect();
+        indexed.sort_by(|(ia, wa), (ib, wb)| {
+            let sa = self.state.window_mru.get(&wa.hwnd).copied().unwrap_or(0);
+            let sb = self.state.window_mru.get(&wb.hwnd).copied().unwrap_or(0);
+            sb.cmp(&sa)
+                .then_with(|| wa.is_minimized.cmp(&wb.is_minimized))
+                .then_with(|| {
+                    if wa.is_minimized {
+                        ib.cmp(ia)
+                    } else {
+                        ia.cmp(ib)
+                    }
+                })
+        });
+        indexed.into_iter().map(|(_, w)| w).collect()
+    }
+
     fn on_win_event(&mut self, event: u32, hwnd_val: isize) {
         clear_pending_winevent_coalesce();
+        if hwnd_val != 0 {
+            if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZEEND {
+                self.state.touch_window_mru(hwnd_val);
+            } else if event == EVENT_SYSTEM_MINIMIZESTART {
+                self.recent_batch_minimizes
+                    .retain(|(_, at)| at.elapsed().as_millis() < 1500);
+                if !self.recent_batch_minimizes.iter().any(|(h, _)| *h == hwnd_val) {
+                    self.state.touch_window_mru(hwnd_val);
+                }
+            }
+        }
         if event == EVENT_SYSTEM_MINIMIZESTART && hwnd_val != 0 {
             if self.state.config.window_zoom_animation {
                 // Exact Muelle event-driven Genie: ONLY runs once Windows confirms real minimize!
