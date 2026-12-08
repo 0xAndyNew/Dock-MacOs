@@ -20,10 +20,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_LBUTTON, VK_MENU,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow,
 };
@@ -1439,34 +1436,13 @@ unsafe fn is_window_foreground_or_owned(base_hwnd: HWND, target: HWND) -> bool {
     root == target || root == base_hwnd
 }
 
-unsafe fn send_extended_alt_key(up: bool) {
-    let flags = if up {
-        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
-    } else {
-        KEYEVENTF_EXTENDEDKEY
-    };
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_MENU,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-}
-
 /// Brings a single window reliably to the foreground like the native Windows Taskbar:
 /// - Resolves `GetLastActivePopup` so apps with open modal dialogs activate the dialog directly.
 /// - Restores minimized windows synchronously (`ShowWindow(SW_RESTORE)` when responsive, falling
 ///   back to `ShowWindowAsync` / `WM_SYSCOMMAND(SC_RESTORE)` / `SwitchToThisWindow`) BEFORE activating.
 /// - Bypasses Windows 11 Foreground Lock cleanly for our `WS_EX_NOACTIVATE` Dock and delayed Genie
 ///   restore timers via `AttachThreadInput`, safe non-topmost Z-order bump (`HWND_TOPMOST` ->
-///   `HWND_NOTOPMOST`), benign extended `VK_MENU` foreground unlock, and `SwitchToThisWindow`.
+///   `HWND_NOTOPMOST`), and `SwitchToThisWindow` (without synthetic `Alt` key injection).
 pub fn focus_window(hwnd_val: isize) {
     let base_hwnd = HWND(hwnd_val as *mut _);
     unsafe {
@@ -1558,8 +1534,7 @@ pub fn focus_window(hwnd_val: isize) {
             }
         }
 
-        // Pass 3: Guaranteed visual Z-order raise + benign Alt foreground-lock unlock
-        // (defeats Windows 11 Foreground Lock when called from WS_EX_NOACTIVATE Dock or WM_TIMER!)
+        // Pass 3: Guaranteed visual Z-order raise (no synthetic Alt key injection that can stick under UIPI!)
         if !is_window_foreground_or_owned(base_hwnd, target) {
             let was_topmost =
                 (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
@@ -1584,10 +1559,8 @@ pub fn focus_window(hwnd_val: isize) {
                 );
             }
 
-            send_extended_alt_key(false);
             let _ = BringWindowToTop(target);
             let _ = SetForegroundWindow(target);
-            send_extended_alt_key(true);
         }
 
         // Pass 4: Final Shell SwitchToThisWindow fallback (also covers elevated UIPI targets)
