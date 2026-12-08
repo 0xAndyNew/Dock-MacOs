@@ -6,6 +6,7 @@ pub mod settings_window;
 pub mod spotlight_window;
 pub mod stacks_popup;
 pub mod tray_popup;
+pub mod window_preview_popup;
 pub mod zoom_animator;
 
 /// Shared command enum dispatched from Context Menu, Top Menu Bar, Control Center, and Settings back to DockController.

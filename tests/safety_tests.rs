@@ -1067,3 +1067,84 @@ fn minimized_and_visible_windows_order_newest_first_by_mru_and_zorder_fallback()
         vec![10, 20]
     );
 }
+
+#[test]
+fn window_preview_popup_layout_positioning_and_thumbnail_fit() {
+    use macdock::config::DockPosition;
+    use macdock::platform::RectI;
+    use macdock::ui::window_preview_popup::{
+        compute_preview_popup_layout, compute_preview_popup_pos, fit_thumbnail_dest_rect,
+    };
+
+    // 1. Grid layout sizing on 1920px vs 1024px monitors + cap at 15 cards
+    let l2 = compute_preview_popup_layout(2, 1920.0);
+    assert_eq!((l2.cols, l2.rows), (2, 1));
+    assert_eq!(l2.w_dips, 12.0 * 2.0 + 2.0 * 228.0 + 10.0);
+    assert_eq!(l2.h_dips, 12.0 * 2.0 + 166.0);
+
+    let l3 = compute_preview_popup_layout(3, 1920.0);
+    assert_eq!((l3.cols, l3.rows), (3, 1));
+
+    let l5 = compute_preview_popup_layout(5, 1920.0);
+    assert_eq!((l5.cols, l5.rows), (5, 1));
+
+    let l8 = compute_preview_popup_layout(8, 1920.0);
+    assert_eq!((l8.cols, l8.rows), (5, 2));
+
+    let l_narrow = compute_preview_popup_layout(8, 1024.0);
+    assert_eq!((l_narrow.cols, l_narrow.rows), (4, 2));
+
+    let l_capped = compute_preview_popup_layout(40, 1920.0);
+    assert_eq!((l_capped.cols, l_capped.rows), (5, 3));
+
+    // 2. Positioning & edge clamping across Bottom, Left, Right and negative-Y secondary monitor
+    let mon1 = RectI::new(0, 0, 1920, 1080);
+    assert_eq!(
+        compute_preview_popup_pos(960, 1004, 490, 190, mon1, DockPosition::Bottom),
+        (960 - 245, 1004 - 190 - 12)
+    );
+    // Clamped near right monitor edge
+    assert_eq!(
+        compute_preview_popup_pos(1890, 1004, 490, 190, mon1, DockPosition::Bottom),
+        (1920 - 490 - 10, 1004 - 190 - 12)
+    );
+    // Left and Right Dock positions
+    assert_eq!(
+        compute_preview_popup_pos(76, 540, 490, 190, mon1, DockPosition::Left),
+        (88, 540 - 95)
+    );
+    assert_eq!(
+        compute_preview_popup_pos(1844, 540, 490, 190, mon1, DockPosition::Right),
+        (1844 - 490 - 12, 540 - 95)
+    );
+    // Secondary monitor with negative-Y bounds
+    let mon2 = RectI::new(1920, -43, 3840, 1037);
+    assert_eq!(
+        compute_preview_popup_pos(1930, 50, 490, 190, mon2, DockPosition::Bottom),
+        (1930, -33)
+    );
+
+    // 3. Aspect-ratio thumbnail fit inside a 206x120 box
+    let box_rect = RectI::new(10, 40, 216, 160);
+    // 16:9 widescreen (1920x1080) -> fits width 206, height ~116, centered vertically
+    let wide = fit_thumbnail_dest_rect(box_rect, 1920, 1080);
+    assert_eq!(wide.width(), 206);
+    assert_eq!(wide.height(), 116);
+    assert_eq!(wide.left, 10);
+    assert_eq!(wide.top, 42);
+
+    // Portrait window (900x1600) -> fits height 120, width 68, centered horizontally
+    let tall = fit_thumbnail_dest_rect(box_rect, 900, 1600);
+    assert_eq!(tall.height(), 120);
+    assert_eq!(tall.width(), 68);
+    assert_eq!(tall.top, 40);
+    assert_eq!(tall.left, 10 + (206 - 68) / 2);
+
+    // Square window (500x500) -> 120x120 centered horizontally
+    let sq = fit_thumbnail_dest_rect(box_rect, 500, 500);
+    assert_eq!(sq.width(), 120);
+    assert_eq!(sq.height(), 120);
+
+    // Zero-size fallback returns box_rect unchanged
+    assert_eq!(fit_thumbnail_dest_rect(box_rect, 0, 0), box_rect);
+}

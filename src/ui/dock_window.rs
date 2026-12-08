@@ -53,6 +53,7 @@ use crate::ui::settings_window::SettingsWindow;
 use crate::ui::spotlight_window::SpotlightWindow;
 use crate::ui::stacks_popup::StacksPopup;
 use crate::ui::tray_popup::TrayPopup;
+use crate::ui::window_preview_popup::{WindowPreviewItem, WindowPreviewPopup};
 use crate::ui::zoom_animator::WindowZoomAnimator;
 use crate::ui::{UiCommand, WM_MACDOCK_COMMAND};
 use std::path::Path;
@@ -139,6 +140,7 @@ pub struct DockApp {
     context_menu: Box<ContextMenuPopup>,
     stacks_popup: Box<StacksPopup>,
     tray_popup: Box<TrayPopup>,
+    window_preview: Box<WindowPreviewPopup>,
     spotlight: Box<SpotlightWindow>,
     search_index: Arc<SearchIndex>,
     spotlight_hotkey_ok: bool,
@@ -168,6 +170,7 @@ pub struct DockApp {
     fullscreen_suppressed: bool,
     input_hwnd_hidden: bool,
     tray_overflow_open_on_press: bool,
+    preview_open_app_on_press: Option<String>,
     /// `(hwnd, slot_idx, whole_rect, visible_rect, when)` recorded when a Dock click requests minimize.
     /// Genie ONLY launches once Windows confirms minimize via `EVENT_SYSTEM_MINIMIZESTART` (exact Muelle!),
     /// so an app that refuses/blocks minimizing NEVER plays a fake Genie animation!
@@ -258,6 +261,8 @@ impl DockApp {
             let context_menu = ContextMenuPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let stacks_popup = StacksPopup::new(gpu.clone())?;
             let tray_popup = TrayPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
+            let window_preview =
+                WindowPreviewPopup::new(gpu.clone(), input_hwnd, cmd_queue.clone())?;
             let search_index = SearchIndex::new();
             search_index.ensure_indexed(
                 state.config.pinned_apps.clone(),
@@ -325,6 +330,7 @@ impl DockApp {
                 context_menu,
                 stacks_popup,
                 tray_popup,
+                window_preview,
                 spotlight,
                 search_index,
                 spotlight_hotkey_ok: false,
@@ -353,6 +359,7 @@ impl DockApp {
                 fullscreen_suppressed: false,
                 input_hwnd_hidden: false,
                 tray_overflow_open_on_press: false,
+                preview_open_app_on_press: None,
                 pending_dock_minimizes: Vec::new(),
                 recent_batch_minimizes: Vec::new(),
                 calmed_windows: Vec::new(),
@@ -609,6 +616,7 @@ impl DockApp {
         self.context_menu.is_visible()
             || self.stacks_popup.is_visible()
             || self.tray_popup.is_visible()
+            || self.window_preview.is_visible()
             || self.spotlight.is_visible()
             || self.control_center.is_visible()
     }
@@ -617,6 +625,7 @@ impl DockApp {
         self.context_menu.hide();
         self.stacks_popup.hide();
         self.tray_popup.hide();
+        self.window_preview.hide();
         self.spotlight.hide();
         self.control_center.hide();
     }
@@ -673,6 +682,7 @@ impl DockApp {
         }
         self.control_center.hide();
         self.tray_popup.hide();
+        self.window_preview.hide();
         self.context_menu.hide();
         self.stacks_popup.hide();
 
@@ -1713,6 +1723,7 @@ impl DockApp {
         self.tray_overflow_open_on_press =
             matches!(self.state.slots.get(hidx), Some(DockSlotItem::SystemTray))
                 && is_native_tray_overflow_visible();
+        self.preview_open_app_on_press = self.window_preview.visible_app_key().map(|s| s.to_string());
         self.state.pressed_slot = Some(hidx);
         self.set_high_fps(true);
         unsafe {
@@ -1784,14 +1795,19 @@ impl DockApp {
     }
 
     fn activate_slot_click(&mut self, hidx: usize) {
+        let open_preview_app = self.preview_open_app_on_press.take();
         let Some(item) = self.state.slots.get(hidx).cloned() else { return };
         match item {
             DockSlotItem::StartMenu => {
                 open_start_menu_reliable(self.input_hwnd);
             }
             DockSlotItem::PinnedApp { app, app_key, windows, .. } => {
-                let handled_live =
-                    !windows.is_empty() && self.activate_or_toggle_app_windows(hidx, &windows);
+                if open_preview_app.as_deref() == Some(app_key.as_str()) {
+                    self.window_preview.hide();
+                    return;
+                }
+                let handled_live = !windows.is_empty()
+                    && self.activate_or_toggle_app_windows(hidx, &app_key, &windows);
                 if !handled_live {
                     // Refresh live windows once before launching in case a window was just created or replaced
                     self.state.refresh_windows();
@@ -1810,7 +1826,11 @@ impl DockApp {
                         None
                     });
                     if let Some((new_idx, fresh_windows)) = refreshed_slot {
-                        let _ = self.activate_or_toggle_app_windows(new_idx, &fresh_windows);
+                        let _ = self.activate_or_toggle_app_windows(
+                            new_idx,
+                            &app_key,
+                            &fresh_windows,
+                        );
                     } else {
                         let app_path = app.path.clone();
                         if crate::platform::tray_bridge::is_tray_only_single_instance_utility(&app_path) {
@@ -1859,8 +1879,12 @@ impl DockApp {
                 }
             }
             DockSlotItem::RunningApp { app_key, exe_path, aumid, windows, .. } => {
-                let handled =
-                    !windows.is_empty() && self.activate_or_toggle_app_windows(hidx, &windows);
+                if open_preview_app.as_deref() == Some(app_key.as_str()) {
+                    self.window_preview.hide();
+                    return;
+                }
+                let handled = !windows.is_empty()
+                    && self.activate_or_toggle_app_windows(hidx, &app_key, &windows);
                 if !handled {
                     self.state.refresh_windows();
                     self.last_window_poll = Instant::now();
@@ -1878,7 +1902,11 @@ impl DockApp {
                         None
                     });
                     if let Some((new_idx, fresh_windows)) = refreshed {
-                        let _ = self.activate_or_toggle_app_windows(new_idx, &fresh_windows);
+                        let _ = self.activate_or_toggle_app_windows(
+                            new_idx,
+                            &app_key,
+                            &fresh_windows,
+                        );
                     } else if !exe_path.is_empty() {
                         let app_path = exe_path.clone();
                         let app_aumid = aumid.clone();
@@ -1920,6 +1948,7 @@ impl DockApp {
             DockSlotItem::SystemTray => {
                 self.control_center.hide();
                 self.tray_popup.hide();
+                self.window_preview.hide();
                 self.context_menu.hide();
                 self.stacks_popup.hide();
                 let was_open = std::mem::replace(&mut self.tray_overflow_open_on_press, false);
@@ -1947,6 +1976,7 @@ impl DockApp {
                     self.control_center.hide();
                 } else {
                     self.tray_popup.hide();
+                    self.window_preview.hide();
                     let (ax, ay) = self.slot_screen_top_center(hidx);
                     let mon = self.state.active_monitor();
                     self.control_center.show(
@@ -1963,6 +1993,7 @@ impl DockApp {
                 }
             }
             DockSlotItem::FolderStack { folder, .. } => {
+                self.window_preview.hide();
                 let (ax, ay) = self.slot_screen_top_center(hidx);
                 let mon = self.state.active_monitor();
                 self.stacks_popup.show(
@@ -2003,6 +2034,7 @@ impl DockApp {
     }
 
     fn on_rbutton_up(&mut self) {
+        self.window_preview.hide();
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -2697,7 +2729,10 @@ impl DockApp {
         for cmd in cmds {
             match cmd {
                 UiCommand::FocusWindow(h) => {
+                    self.zoom_animator.flush_pending();
+                    set_dwm_transitions_disabled(h, false);
                     focus_window(h);
+                    self.state.touch_window_mru(h);
                     self.pending_window_refresh = true;
                     self.schedule_delayed_window_refresh(220);
                 }
@@ -3238,9 +3273,75 @@ impl DockApp {
     fn activate_or_toggle_app_windows(
         &mut self,
         slot_idx: usize,
+        app_key: &str,
         windows: &[crate::platform::window_tracker::TrackedWindow],
     ) -> bool {
         // Always check LIVE native Win32 state (never stale cached snapshots!)
+        let selectable: Vec<TrackedWindow> = windows
+            .iter()
+            .filter(|w| is_real_visible_window_live(w.hwnd) || is_window_minimized_live(w.hwnd))
+            .cloned()
+            .collect();
+        if selectable.len() >= 2 {
+            let sorted = self.sort_windows_mru(&selectable);
+            self.hide_all_popups();
+
+            let (icon_path, icon_aumid, fb_hwnd) = match self.state.slots.get(slot_idx) {
+                Some(DockSlotItem::PinnedApp { app, .. }) => (
+                    app.path.clone(),
+                    app.aumid
+                        .clone()
+                        .or_else(|| sorted.iter().find_map(|w| w.aumid.clone())),
+                    sorted.first().map(|w| w.hwnd),
+                ),
+                _ => (
+                    sorted
+                        .first()
+                        .map(|w| w.exe_path.clone())
+                        .unwrap_or_default(),
+                    sorted.iter().find_map(|w| w.aumid.clone()),
+                    sorted.first().map(|w| w.hwnd),
+                ),
+            };
+            let (app_icon, _) = self.state.icon_cache.get_or_load_app_with_status(
+                &icon_path,
+                icon_aumid.as_deref(),
+                fb_hwnd,
+                self.state.config.macos_squircle_icons,
+                self.state.dark_mode,
+            );
+
+            let preview_items: Vec<WindowPreviewItem> = sorted
+                .iter()
+                .map(|w| WindowPreviewItem {
+                    hwnd: w.hwnd,
+                    title: if w.title.trim().is_empty() {
+                        w.app_name.clone()
+                    } else {
+                        w.title.clone()
+                    },
+                    is_minimized: is_window_minimized_live(w.hwnd),
+                    is_foreground: w.is_foreground,
+                    app_icon: Some(app_icon.clone()),
+                    fallback_snapshot: self.state.thumbnail_cache.get(&w.hwnd).cloned(),
+                })
+                .collect();
+
+            let (ax, ay) = self.slot_screen_anchor_for_flyout(slot_idx);
+            let mon = self.state.active_monitor();
+            self.window_preview.show(
+                app_key.to_string(),
+                preview_items,
+                ax,
+                ay,
+                mon.bounds,
+                mon.dpi,
+                self.state.dark_mode,
+                self.state.config.position,
+            );
+            return true;
+        }
+
         let live_hwnds: Vec<isize> = windows
             .iter()
             .map(|w| w.hwnd)
